@@ -1,0 +1,13 @@
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index 22f209f..3cd2c16 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -790,6 +790,8 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+         flags = request->security_flags;
+         if (request->netconn)
+         {
++            if (request->netconn->secure)
++                flags |= SECURITY_FLAG_SECURE;
+             bits = netconn_get_cipher_strength( request->netconn );
+             if (bits >= 128)
+                 flags |= SECURITY_FLAG_STRENGTH_STRONG;

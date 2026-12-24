@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="name">
+  <title id="name">CMon — folded ribbon C</title>
+  <defs>
+    <linearGradient id="base" x1="12%" y1="20%" x2="83%" y2="91%">
+      <stop stop-color="#630021"/>
+      <stop offset=".55" stop-color="#cc0027"/>
+      <stop offset="1" stop-color="#ff3841"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="34%" y1="91%" x2="68%" y2="4%">
+      <stop stop-color="#8a002e"/>
+      <stop offset=".46" stop-color="#ec002f"/>
+      <stop offset="1" stop-color="#ff542e"/>
+    </linearGradient>
+    <linearGradient id="tip" x1="10%" y1="65%" x2="100%" y2="30%">
+      <stop stop-color="#ff7253"/>
+      <stop offset=".6" stop-color="#ff3028"/>
+      <stop offset="1" stop-color="#ef0028"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#base)" d="M34 134Q36 202 78 225c15 8 33 13 53 13 44 0 80-23 100-63l-39-24c-19 17-38 24-61 21-22-3-39-17-43-40z"/>
+  <path fill="url(#fold)" d="M231 73C212 37 178 18 135 18 70 18 20 65 20 128c0 43 23 78 58 97-15-35-7-70 24-94 18-14 43-22 66-23z"/>
+  <path fill="url(#tip)" d="M27 166C23 97 127 87 168 108l63-35C207 33 156 26 111 43 58 63 13 111 27 166z"/>
+</svg>

@@ -1,0 +1,13 @@
+/target/
+/proton-wine-build/
+/proton-wine-src/
+/tests/*.exe
+*.jsonl
+!tests/*.jsonl
+*.log
+*.pem
+*.key
+*.pfx
+*.p12
+.env
+.env.*

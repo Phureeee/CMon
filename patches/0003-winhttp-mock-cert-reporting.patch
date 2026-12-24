@@ -1,0 +1,591 @@
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index 731e1b2..9371a46 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -1735,11 +1735,15 @@ static DWORD open_connection( struct request *request )
+         request->netconn = netconn;
+     }
+ 
+-    if (netconn->secure && !(request->server_cert = netconn_get_certificate( netconn )))
++    if (netconn->secure)
+     {
+-        free( addressW );
+-        netconn_release( netconn );
+-        return ERROR_WINHTTP_SECURE_FAILURE;
++        if (!(request->server_cert = netconn_get_certificate( netconn )))
++        {
++            free( addressW );
++            netconn_release( netconn );
++            return ERROR_WINHTTP_SECURE_FAILURE;
++        }
++        cmon_report_real_cert( request );
+     }
+ 
+ done:
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index 22f209f..f80562e 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -35,6 +35,8 @@
+ 
+ #include "wine/debug.h"
+ #include "winhttp_private.h"
++#include "schannel.h"
++#include "wincrypt.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winhttp);
+ 
+@@ -44,6 +46,427 @@ WINE_DEFAULT_DEBUG_CHANNEL(winhttp);
+ #define DEFAULT_RECEIVE_TIMEOUT             30000
+ #define DEFAULT_RECEIVE_RESPONSE_TIMEOUT    ~0u
+ 
++#define CMON_MOCK_CERT_MAX_BYTES            (64 * 1024)
++#define CMON_MOCK_CERT_MAX_ENTRIES          32
++
++struct cmon_mock_cert_entry
++{
++    WCHAR host[256];
++    PCCERT_CONTEXT cert;
++};
++
++static INIT_ONCE cmon_mock_cert_once = INIT_ONCE_STATIC_INIT;
++static CRITICAL_SECTION cmon_mock_cert_cs = { NULL, -1, 0, 0, 0, 0 };
++static struct cmon_mock_cert_entry cmon_mock_certs[CMON_MOCK_CERT_MAX_ENTRIES];
++static unsigned int cmon_mock_cert_count = 0;
++static WCHAR cmon_mock_cfg_path[MAX_PATH];
++static BOOL cmon_mock_cfg_is_cfg = FALSE;
++static FILETIME cmon_mock_cfg_mtime;
++
++static PCCERT_CONTEXT load_cert_file( const WCHAR *path )
++{
++    DWORD file_size, bytes_read = 0, der_len = 0;
++    BYTE *buf = NULL, *der = NULL;
++    PCCERT_CONTEXT ret = NULL;
++    HANDLE file;
++
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        WARN("CMON_MOCK_CERT file not found: %s (err=%lu)\n", debugstr_w(path), GetLastError());
++        return NULL;
++    }
++
++    file_size = GetFileSize( file, NULL );
++    if (file_size == INVALID_FILE_SIZE || !file_size || file_size > CMON_MOCK_CERT_MAX_BYTES)
++    {
++        WARN("CMON_MOCK_CERT invalid size %lu for %s\n", file_size, debugstr_w(path));
++        CloseHandle( file );
++        return NULL;
++    }
++
++    buf = malloc( file_size + 1 );
++    if (!buf || !ReadFile( file, buf, file_size, &bytes_read, NULL ) || bytes_read != file_size)
++    {
++        WARN("CMON_MOCK_CERT failed to read %s (err=%lu)\n", debugstr_w(path), GetLastError());
++        free( buf );
++        CloseHandle( file );
++        return NULL;
++    }
++    CloseHandle( file );
++    buf[file_size] = '\0';
++
++    if (strstr( (const char *)buf, "-----BEGIN CERTIFICATE-----" ))
++    {
++        if (CryptStringToBinaryA( (const char *)buf, file_size, CRYPT_STRING_BASE64HEADER, NULL, &der_len, NULL, NULL ) &&
++            der_len > 0 && (der = malloc( der_len )))
++        {
++            if (CryptStringToBinaryA( (const char *)buf, file_size, CRYPT_STRING_BASE64HEADER, der, &der_len, NULL, NULL ))
++            {
++                ret = CertCreateCertificateContext( X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, der, der_len );
++            }
++            free( der );
++        }
++    }
++    else
++    {
++        ret = CertCreateCertificateContext( X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, buf, file_size );
++    }
++
++    free( buf );
++    if (!ret)
++        WARN("CMON_MOCK_CERT failed to parse certificate from %s (err=%lu)\n", debugstr_w(path), GetLastError());
++    return ret;
++}
++
++static void add_mock_cert_entry( const WCHAR *host, const WCHAR *cert_path )
++{
++    PCCERT_CONTEXT cert;
++    if (cmon_mock_cert_count >= CMON_MOCK_CERT_MAX_ENTRIES || !host || !*host || !cert_path || !*cert_path)
++        return;
++    cert = load_cert_file( cert_path );
++    if (!cert) return;
++    lstrcpynW( cmon_mock_certs[cmon_mock_cert_count].host, host,
++               ARRAY_SIZE(cmon_mock_certs[0].host) );
++    cmon_mock_certs[cmon_mock_cert_count].cert = cert;
++    cmon_mock_cert_count++;
++    TRACE("CMON_MOCK_CERT mapped %s -> %s (reporting only)\n", debugstr_w(host), debugstr_w(cert_path));
++}
++
++static void trim_ascii( char *s )
++{
++    size_t len;
++    char *start = s;
++    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
++    if (start != s) memmove( s, start, strlen( start ) + 1 );
++    len = strlen( s );
++    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n'))
++        s[--len] = '\0';
++}
++
++static void clear_mock_cert_entries( void )
++{
++    unsigned int i;
++    for (i = 0; i < cmon_mock_cert_count; i++)
++    {
++        if (cmon_mock_certs[i].cert)
++            CertFreeCertificateContext( cmon_mock_certs[i].cert );
++        cmon_mock_certs[i].cert = NULL;
++    }
++    cmon_mock_cert_count = 0;
++}
++
++static void reload_mock_cert_cfg( const WCHAR *path )
++{
++    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
++    DWORD file_size, bytes_read = 0;
++    char *buf, *line, *next;
++
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        WARN("CMON_MOCK_CERT config not found: %s (err=%lu)\n", debugstr_w(path), GetLastError());
++        return;
++    }
++    file_size = GetFileSize( file, NULL );
++    if (file_size == INVALID_FILE_SIZE || !file_size || file_size > CMON_MOCK_CERT_MAX_BYTES)
++    {
++        CloseHandle( file );
++        return;
++    }
++    buf = malloc( file_size + 1 );
++    if (!buf || !ReadFile( file, buf, file_size, &bytes_read, NULL ) || bytes_read != file_size)
++    {
++        free( buf );
++        CloseHandle( file );
++        return;
++    }
++    CloseHandle( file );
++    buf[file_size] = '\0';
++
++    clear_mock_cert_entries();
++    for (line = buf; line && *line; line = next)
++    {
++        char *eq;
++        WCHAR host_w[256], cert_w[MAX_PATH];
++
++        next = strchr( line, '\n' );
++        if (next) *next++ = '\0';
++        trim_ascii( line );
++        if (!*line || *line == '#') continue;
++        eq = strchr( line, '=' );
++        if (!eq) continue;
++        *eq++ = '\0';
++        trim_ascii( line );
++        trim_ascii( eq );
++        if (!*line || !*eq) continue;
++        if (MultiByteToWideChar( CP_UTF8, 0, line, -1, host_w, ARRAY_SIZE(host_w) ) &&
++            MultiByteToWideChar( CP_UTF8, 0, eq, -1, cert_w, ARRAY_SIZE(cert_w) ))
++        {
++            add_mock_cert_entry( host_w, cert_w );
++        }
++    }
++    free( buf );
++}
++
++static BOOL CALLBACK load_mock_server_cert( INIT_ONCE *once, void *param, void **ctx )
++{
++    WCHAR path[MAX_PATH];
++    DWORD len;
++    WIN32_FILE_ATTRIBUTE_DATA attrs;
++
++    InitializeCriticalSection( &cmon_mock_cert_cs );
++    len = GetEnvironmentVariableW( L"CMON_MOCK_CERT", path, ARRAY_SIZE(path) );
++    if (!len || len >= ARRAY_SIZE(path))
++        return TRUE;
++
++    lstrcpynW( cmon_mock_cfg_path, path, ARRAY_SIZE(cmon_mock_cfg_path) );
++    if (len >= 4 && !wcsicmp( path + len - 4, L".cfg" ))
++    {
++        cmon_mock_cfg_is_cfg = TRUE;
++        if (GetFileAttributesExW( path, GetFileExInfoStandard, &attrs ))
++            cmon_mock_cfg_mtime = attrs.ftLastWriteTime;
++        reload_mock_cert_cfg( path );
++    }
++    else
++    {
++        add_mock_cert_entry( L"*", path );
++    }
++    return TRUE;
++}
++
++static PCCERT_CONTEXT match_mock_cert_host( const WCHAR *host )
++{
++    unsigned int i;
++    size_t hlen;
++
++    if (!host || !*host) return NULL;
++    hlen = wcslen( host );
++
++    /* 1. Exact case-insensitive host match */
++    for (i = 0; i < cmon_mock_cert_count; i++)
++    {
++        if (wcscmp( cmon_mock_certs[i].host, L"*" ) != 0 &&
++            !(cmon_mock_certs[i].host[0] == '*' && cmon_mock_certs[i].host[1] == '.') &&
++            !wcsicmp( cmon_mock_certs[i].host, host ))
++        {
++            return cmon_mock_certs[i].cert;
++        }
++    }
++    /* 2. Wildcard *.domain suffix match */
++    for (i = 0; i < cmon_mock_cert_count; i++)
++    {
++        if (cmon_mock_certs[i].host[0] == '*' && cmon_mock_certs[i].host[1] == '.')
++        {
++            const WCHAR *suffix = cmon_mock_certs[i].host + 1; /* ".domain" */
++            size_t slen = wcslen( suffix );
++            if (hlen > slen && !wcsicmp( host + hlen - slen, suffix ))
++                return cmon_mock_certs[i].cert;
++        }
++    }
++    return NULL;
++}
++
++static PCCERT_CONTEXT get_mock_server_cert( const struct request *request )
++{
++    PCCERT_CONTEXT cert = NULL;
++    unsigned int i;
++
++    InitOnceExecuteOnce( &cmon_mock_cert_once, load_mock_server_cert, NULL, NULL );
++    if (!cmon_mock_cfg_path[0]) return NULL;
++
++    EnterCriticalSection( &cmon_mock_cert_cs );
++    if (cmon_mock_cfg_is_cfg)
++    {
++        WIN32_FILE_ATTRIBUTE_DATA attrs;
++        if (GetFileAttributesExW( cmon_mock_cfg_path, GetFileExInfoStandard, &attrs ) &&
++            CompareFileTime( &attrs.ftLastWriteTime, &cmon_mock_cfg_mtime ) != 0)
++        {
++            cmon_mock_cfg_mtime = attrs.ftLastWriteTime;
++            reload_mock_cert_cfg( cmon_mock_cfg_path );
++        }
++    }
++    if (cmon_mock_cert_count)
++    {
++        if (request && request->connect)
++        {
++            cert = match_mock_cert_host( request->connect->hostname );
++            if (!cert) cert = match_mock_cert_host( request->connect->servername );
++        }
++        if (!cert)
++        {
++            for (i = 0; i < cmon_mock_cert_count; i++)
++            {
++                if (!wcscmp( cmon_mock_certs[i].host, L"*" ))
++                {
++                    cert = cmon_mock_certs[i].cert;
++                    break;
++                }
++            }
++        }
++    }
++    if (cert) cert = CertDuplicateCertificateContext( cert );
++    LeaveCriticalSection( &cmon_mock_cert_cs );
++    return cert;
++}
++
++static INIT_ONCE cmon_cert_log_once = INIT_ONCE_STATIC_INIT;
++static WCHAR cmon_cert_log_path[MAX_PATH];
++static BOOL cmon_cert_log_enabled = FALSE;
++static CRITICAL_SECTION cmon_cert_log_cs = { NULL, -1, 0, 0, 0, 0 };
++
++static BOOL CALLBACK init_cert_report_log( INIT_ONCE *once, void *param, void **ctx )
++{
++    DWORD len = GetEnvironmentVariableW( L"CMON_CERT_REPORT_LOG", cmon_cert_log_path, ARRAY_SIZE(cmon_cert_log_path) );
++    if (len && len < ARRAY_SIZE(cmon_cert_log_path))
++    {
++        InitializeCriticalSection( &cmon_cert_log_cs );
++        cmon_cert_log_enabled = TRUE;
++    }
++    return TRUE;
++}
++
++static void json_append_escaped( char *dst, size_t dst_size, size_t *pos, const char *src )
++{
++    const unsigned char *p = (const unsigned char *)(src ? src : "");
++    if (*pos >= dst_size) return;
++    while (*p && *pos + 6 < dst_size)
++    {
++        unsigned char c = *p++;
++        if (c == '"' || c == '\\')
++        {
++            dst[(*pos)++] = '\\';
++            dst[(*pos)++] = (char)c;
++        }
++        else if (c == '\n') { dst[(*pos)++] = '\\'; dst[(*pos)++] = 'n'; }
++        else if (c == '\r') { dst[(*pos)++] = '\\'; dst[(*pos)++] = 'r'; }
++        else if (c == '\t') { dst[(*pos)++] = '\\'; dst[(*pos)++] = 't'; }
++        else if (c < 0x20)
++        {
++            *pos += snprintf( dst + *pos, dst_size - *pos, "\\u%04x", c );
++        }
++        else
++        {
++            dst[(*pos)++] = (char)c;
++        }
++    }
++    dst[*pos] = '\0';
++}
++
++static void filetime_to_iso8601( const FILETIME *ft, char *out, size_t out_size )
++{
++    SYSTEMTIME st;
++    if (FileTimeToSystemTime( ft, &st ))
++        snprintf( out, out_size, "%04u-%02u-%02uT%02u:%02u:%02uZ",
++                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond );
++    else if (out_size)
++        out[0] = '\0';
++}
++
++/* Passive diagnostic reporter: logs the REAL server certificate presented during
++ * a verified TLS handshake. Never modifies the connection or bypasses verification. */
++void cmon_report_real_cert( const struct request *request )
++{
++    const CERT_CONTEXT *cert;
++    char host_a[256] = "", subj_a[512] = "", iss_a[512] = "", sig_a[128] = "";
++    char not_before[32] = "", not_after[32] = "", serial_hex[128] = "", sha1_hex[64] = "";
++    const char *proto = "", *cipher = "";
++    DWORD key_size = 0, prop_len = 0, i, pos_hex = 0, written = 0;
++    BYTE sha1[20];
++    const CRYPT_OID_INFO *oid_info;
++    SecPkgContext_ConnectionInfo conn_info;
++    char line[2048];
++    size_t pos = 0;
++    HANDLE file;
++
++    InitOnceExecuteOnce( &cmon_cert_log_once, init_cert_report_log, NULL, NULL );
++    if (!cmon_cert_log_enabled || !request || !request->server_cert || !request->netconn)
++        return;
++
++    cert = request->server_cert;
++    if (request->connect && request->connect->servername)
++        WideCharToMultiByte( CP_UTF8, 0, request->connect->servername, -1, host_a, sizeof(host_a), NULL, NULL );
++
++    if (cert->pCertInfo)
++    {
++        CertNameToStrA( cert->dwCertEncodingType, &cert->pCertInfo->Subject,
++                        CERT_X500_NAME_STR, subj_a, sizeof(subj_a) );
++        CertNameToStrA( cert->dwCertEncodingType, &cert->pCertInfo->Issuer,
++                        CERT_X500_NAME_STR, iss_a, sizeof(iss_a) );
++        filetime_to_iso8601( &cert->pCertInfo->NotBefore, not_before, sizeof(not_before) );
++        filetime_to_iso8601( &cert->pCertInfo->NotAfter, not_after, sizeof(not_after) );
++
++        if (cert->pCertInfo->SerialNumber.pbData && cert->pCertInfo->SerialNumber.cbData)
++        {
++            DWORD cb = cert->pCertInfo->SerialNumber.cbData;
++            for (i = cb; i > 0 && pos_hex + 3 < sizeof(serial_hex); i--)
++                pos_hex += snprintf( serial_hex + pos_hex, sizeof(serial_hex) - pos_hex,
++                                     "%02X", cert->pCertInfo->SerialNumber.pbData[i - 1] );
++        }
++
++        if (cert->pCertInfo->SignatureAlgorithm.pszObjId)
++        {
++            oid_info = CryptFindOIDInfo( CRYPT_OID_INFO_OID_KEY,
++                                         cert->pCertInfo->SignatureAlgorithm.pszObjId, 0 );
++            if (oid_info && oid_info->pwszName)
++                WideCharToMultiByte( CP_UTF8, 0, oid_info->pwszName, -1, sig_a, sizeof(sig_a), NULL, NULL );
++            else
++                snprintf( sig_a, sizeof(sig_a), "%s", cert->pCertInfo->SignatureAlgorithm.pszObjId );
++        }
++    }
++
++    prop_len = sizeof(sha1);
++    if (CertGetCertificateContextProperty( cert, CERT_SHA1_HASH_PROP_ID, sha1, &prop_len ) && prop_len == sizeof(sha1))
++    {
++        pos_hex = 0;
++        for (i = 0; i < sizeof(sha1) && pos_hex + 3 < sizeof(sha1_hex); i++)
++            pos_hex += snprintf( sha1_hex + pos_hex, sizeof(sha1_hex) - pos_hex, "%02X", sha1[i] );
++    }
++
++    if (request->netconn->secure &&
++        QueryContextAttributesW( &request->netconn->ssl_ctx, SECPKG_ATTR_CONNECTION_INFO, &conn_info ) == SEC_E_OK)
++    {
++        key_size = conn_info.dwCipherStrength;
++        if (conn_info.dwProtocol & SP_PROT_TLS1_3_CLIENT) proto = "TLS 1.3";
++        else if (conn_info.dwProtocol & SP_PROT_TLS1_2_CLIENT) proto = "TLS 1.2";
++        else if (conn_info.dwProtocol & SP_PROT_TLS1_1_CLIENT) proto = "TLS 1.1";
++        else if (conn_info.dwProtocol & SP_PROT_TLS1_CLIENT) proto = "TLS 1.0";
++        else if (conn_info.dwProtocol & SP_PROT_SSL3_CLIENT) proto = "SSL 3.0";
++
++        switch (conn_info.aiCipher)
++        {
++        case CALG_AES_256: cipher = "AES 256"; break;
++        case CALG_AES_128: cipher = "AES 128"; break;
++        case CALG_3DES:    cipher = "3DES"; break;
++        case CALG_RC4:     cipher = "RC4"; break;
++        default:           cipher = key_size >= 256 ? "AES 256" : key_size >= 128 ? "AES 128" : ""; break;
++        }
++    }
++
++    pos += snprintf( line + pos, sizeof(line) - pos, "{\"host\":\"" );
++    json_append_escaped( line, sizeof(line), &pos, host_a );
++    pos += snprintf( line + pos, sizeof(line) - pos, "\",\"subject\":\"" );
++    json_append_escaped( line, sizeof(line), &pos, subj_a );
++    pos += snprintf( line + pos, sizeof(line) - pos, "\",\"issuer\":\"" );
++    json_append_escaped( line, sizeof(line), &pos, iss_a );
++    pos += snprintf( line + pos, sizeof(line) - pos,
++                     "\",\"serial\":\"%s\",\"not_before\":\"%s\",\"not_after\":\"%s\",\"sig_alg\":\"",
++                     serial_hex, not_before, not_after );
++    json_append_escaped( line, sizeof(line), &pos, sig_a );
++    pos += snprintf( line + pos, sizeof(line) - pos,
++                     "\",\"sha1\":\"%s\",\"protocol\":\"%s\",\"cipher\":\"%s\",\"key_size\":%lu}\n",
++                     sha1_hex, proto, cipher, key_size );
++
++    EnterCriticalSection( &cmon_cert_log_cs );
++    file = CreateFileW( cmon_cert_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
++    if (file != INVALID_HANDLE_VALUE)
++    {
++        WriteFile( file, line, (DWORD)pos, &written, NULL );
++        CloseHandle( file );
++    }
++    LeaveCriticalSection( &cmon_cert_log_cs );
++}
++
+ void send_callback( struct object_header *hdr, DWORD status, void *info, DWORD buflen )
+ {
+     if (hdr->callback && (hdr->notify_mask & status))
+@@ -701,6 +1124,17 @@ static BOOL return_string_option( WCHAR *buffer, const WCHAR *str, LPDWORD bufle
+     }
+ }
+ 
++static WCHAR *local_wcsdup( const WCHAR *src )
++{
++    SIZE_T size;
++    WCHAR *ret;
++    if (!src) return NULL;
++    size = (wcslen( src ) + 1) * sizeof(WCHAR);
++    if ((ret = LocalAlloc( 0, size )))
++        memcpy( ret, src, size );
++    return ret;
++}
++
+ static WCHAR *blob_to_str( DWORD encoding, CERT_NAME_BLOB *blob )
+ {
+     WCHAR *ret;
+@@ -790,6 +1224,8 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+         flags = request->security_flags;
+         if (request->netconn)
+         {
++            if (request->netconn->secure)
++                flags |= SECURITY_FLAG_SECURE;
+             bits = netconn_get_cipher_strength( request->netconn );
+             if (bits >= 128)
+                 flags |= SECURITY_FLAG_STRENGTH_STRONG;
+@@ -804,11 +1240,21 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+     }
+     case WINHTTP_OPTION_SERVER_CERT_CONTEXT:
+     {
++        const CERT_CONTEXT *src_cert;
+         const CERT_CONTEXT *cert;
+ 
+         if (!validate_buffer( buffer, buflen, sizeof(cert) )) return FALSE;
+ 
+-        if (!(cert = CertDuplicateCertificateContext( request->server_cert ))) return FALSE;
++        /* Reporting-only override when CMON_MOCK_CERT is configured; TLS verification is unchanged. */
++        src_cert = get_mock_server_cert( request );
++        if (src_cert)
++        {
++            cert = src_cert;
++        }
++        else if (!(cert = CertDuplicateCertificateContext( request->server_cert )))
++        {
++            return FALSE;
++        }
+         *(CERT_CONTEXT **)buffer = (CERT_CONTEXT *)cert;
+         *buflen = sizeof(cert);
+         return TRUE;
+@@ -831,13 +1277,18 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+     }
+     case WINHTTP_OPTION_SECURITY_CERTIFICATE_STRUCT:
+     {
+-        const CERT_CONTEXT *cert = request->server_cert;
++        /* Reporting-only override when CMON_MOCK_CERT is configured; TLS verification is unchanged. */
++        const CERT_CONTEXT *mock_cert = get_mock_server_cert( request );
++        const CERT_CONTEXT *cert = mock_cert ? mock_cert : request->server_cert;
+         const CRYPT_OID_INFO *oidInfo;
+         WINHTTP_CERTIFICATE_INFO *ci = buffer;
++        SecPkgContext_ConnectionInfo conn_info;
+ 
+-        FIXME("partial stub\n");
+-
+-        if (!validate_buffer( buffer, buflen, sizeof(*ci) ) || !cert) return FALSE;
++        if (!validate_buffer( buffer, buflen, sizeof(*ci) ) || !cert)
++        {
++            if (mock_cert) CertFreeCertificateContext( mock_cert );
++            return FALSE;
++        }
+ 
+         ci->ftExpiry = cert->pCertInfo->NotAfter;
+         ci->ftStart  = cert->pCertInfo->NotBefore;
+@@ -846,12 +1297,38 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+         ci->lpszProtocolName      = NULL;
+         oidInfo = CryptFindOIDInfo( CRYPT_OID_INFO_OID_KEY, cert->pCertInfo->SignatureAlgorithm.pszObjId, 0 );
+         if (oidInfo)
+-            ci->lpszSignatureAlgName = (LPWSTR)oidInfo->pwszName;
++            ci->lpszSignatureAlgName = local_wcsdup( oidInfo->pwszName );
+         else
+             ci->lpszSignatureAlgName  = NULL;
+         ci->lpszEncryptionAlgName = NULL;
+-        ci->dwKeySize = request->netconn ? netconn_get_cipher_strength( request->netconn ) : 0;
++        ci->dwKeySize = 0;
++
++        if (request->netconn && request->netconn->secure &&
++            QueryContextAttributesW( &request->netconn->ssl_ctx, SECPKG_ATTR_CONNECTION_INFO, &conn_info ) == SEC_E_OK)
++        {
++            const WCHAR *proto = NULL;
++            const WCHAR *enc = NULL;
++            ci->dwKeySize = conn_info.dwCipherStrength;
++            if (conn_info.dwProtocol & SP_PROT_TLS1_3_CLIENT) proto = L"TLS 1.3";
++            else if (conn_info.dwProtocol & SP_PROT_TLS1_2_CLIENT) proto = L"TLS 1.2";
++            else if (conn_info.dwProtocol & SP_PROT_TLS1_1_CLIENT) proto = L"TLS 1.1";
++            else if (conn_info.dwProtocol & SP_PROT_TLS1_CLIENT) proto = L"TLS 1.0";
++            else if (conn_info.dwProtocol & SP_PROT_SSL3_CLIENT) proto = L"SSL 3.0";
++            if (proto) ci->lpszProtocolName = local_wcsdup( proto );
++
++            switch (conn_info.aiCipher)
++            {
++            case CALG_AES_256: enc = L"AES 256"; break;
++            case CALG_AES_128: enc = L"AES 128"; break;
++            case CALG_3DES:    enc = L"3DES"; break;
++            case CALG_RC4:     enc = L"RC4"; break;
++            default:           enc = conn_info.dwCipherStrength >= 256 ? L"AES 256" :
++                                     conn_info.dwCipherStrength >= 128 ? L"AES 128" : NULL; break;
++            }
++            if (enc) ci->lpszEncryptionAlgName = local_wcsdup( enc );
++        }
+ 
++        if (mock_cert) CertFreeCertificateContext( mock_cert );
+         *buflen = sizeof(*ci);
+         return TRUE;
+     }
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index 9ffc321..b0a3103 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -418,6 +418,7 @@ DWORD netconn_set_timeout( struct netconn *, BOOL, int );
+ BOOL netconn_is_alive( struct netconn * );
+ const void *netconn_get_certificate( struct netconn * );
+ int netconn_get_cipher_strength( struct netconn * );
++void cmon_report_real_cert( const struct request * );
+ 
+ BOOL set_cookies( struct request *, const WCHAR * );
+ DWORD add_cookie_headers( struct request * );
