@@ -37,7 +37,7 @@ The repository includes the runtime files in [overlay/](overlay/). The Wine subm
 In a fresh clone, fetch the pinned source and check that the current patch applies.
 
 ```sh
-git submodule update --init proton-wine-src
+git submodule update --init --depth 1 proton-wine-src
 git -C proton-wine-src apply --check ../patches/current-wine.patch
 ```
 
