@@ -1,0 +1,4 @@
+[submodule "proton-wine-src"]
+	path = proton-wine-src
+	url = https://github.com/ValveSoftware/wine.git
+	shallow = true
