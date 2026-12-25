@@ -67,6 +67,10 @@ enum Commands {
         #[arg(long)]
         proxy: Option<String>,
 
+        /// Accept untrusted/incomplete server certificate chains (WinHTTP 12045) inside the sandbox
+        #[arg(long)]
+        insecure_tls: bool,
+
         /// Spawn decoy process(es) inside the sandbox (e.g. --decoy cs2.exe --decoy FiveM.exe)
         #[arg(long = "decoy")]
         decoys: Vec<String>,
@@ -406,6 +410,7 @@ fn main() -> ExitCode {
             no_dxvk,
             net,
             proxy,
+            insecure_tls,
             decoys,
             mock_cert,
             mock_cert_maps,
@@ -428,12 +433,22 @@ fn main() -> ExitCode {
                 use_dxvk: !no_dxvk,
                 allow_net: net,
                 show_display: !xvfb,
+                capture_terminal_stderr: false,
                 use_xvfb: xvfb,
                 proxy_url: proxy,
                 reg_file: None,
                 fake_debugger: false,
+                insecure_tls,
                 block_screenshot: false,
                 fake_processes: decoys,
+                fake_discord: false,
+                fake_discord_user: "cmon_user".into(),
+                fake_discord_id: "123456789012345678".into(),
+                fake_discord_token: "CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN123456".into(),
+                dump_mem_dll: true,
+                clean_mem_dll: true,
+                pc_trust: false,
+                pc_trust_apps: Vec::new(),
                 mitm_ca_cert: None,
                 mock_cert,
                 mock_certs: mock_cert_maps

@@ -28,6 +28,19 @@ struct DroppedEntry {
     size: u64,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RegProfile {
+    name: String,
+    machine_guid: String,
+    product_id: String,
+    computer_name: String,
+    bios_vendor: String,
+    sys_manufacturer: String,
+    sys_product: String,
+    board_product: String,
+    bios_version: String,
+}
+
 #[derive(PartialEq, Eq)]
 enum SidebarTab {
     Apis,
@@ -76,6 +89,56 @@ const COL_ACCENT: Color32 = Color32::from_rgb(76, 156, 240);
 
 const ICON_RGBA: &[u8] = include_bytes!("../assets/cmon-icon.rgba");
 const ICON_SIZE: u32 = 128;
+
+fn log_stderr(tx: &mpsc::SyncSender<RunEvent>, line: &str) -> std::io::Result<()> {
+    if line.contains("wrong ELF class: ELFCLASS64") || line.contains("openvrpaths.vrpath") {
+        return Ok(());
+    }
+    let level = if line.starts_with("wineserver: using ") || line.contains(":fixme:") {
+        "info"
+    } else {
+        "err"
+    };
+    tx.send(RunEvent::Log(format!("[{level}] {line}")))
+        .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+}
+
+fn wait_with_terminal_log(
+    child: &mut Child,
+    log: crate::runner::TerminalLog,
+    tx: &mpsc::SyncSender<RunEvent>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut reader = BufReader::new(&log.reader);
+    let mut pending = Vec::new();
+    loop {
+        let status = child.try_wait()?;
+        // A FIFO may have no writer during terminal startup. Only the terminal
+        // process exiting signals completion. Drain once more before Finished.
+        loop {
+            match reader.read_until(b'\n', &mut pending) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    let _ = tx.send(RunEvent::Log(format!("[err] Console read: {err}")));
+                    return child.wait();
+                }
+            }
+            if pending.ends_with(b"\n") || pending.len() >= 65536 {
+                let line = String::from_utf8_lossy(&pending);
+                let _ = log_stderr(tx, line.trim_end_matches(['\r', '\n']));
+                pending.clear();
+            }
+        }
+        if let Some(status) = status {
+            if !pending.is_empty() {
+                let _ = log_stderr(tx, &String::from_utf8_lossy(&pending));
+            }
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
 
 fn read_trace_batch(
     reader: &mut impl BufRead,
@@ -135,7 +198,9 @@ pub struct CMonApp {
     proxy_testing: bool,
     proxy_rx: Option<Receiver<String>>,
     fake_debugger: bool,
+    insecure_tls: bool,
     block_screenshot: bool,
+    trace_children: bool,
     running: bool,
     run_exit_code: Option<i32>,
     run_rx: Option<Receiver<RunEvent>>,
@@ -158,6 +223,7 @@ pub struct CMonApp {
     follow_filter: String,
     errors_only: bool,
     has_buf_only: bool,
+    hide_dll_callers: bool,
     hidden_apis: HashSet<String>,
     hidden_callers: HashSet<String>,
     hidden_dlls: HashSet<String>,
@@ -202,6 +268,9 @@ pub struct CMonApp {
     reg_sys_product: String,
     reg_board_product: String,
     reg_bios_version: String,
+    reg_profiles: Vec<RegProfile>,
+    reg_profile_name_input: String,
+    default_reg_profile: Option<String>,
 
     // Fake decoy processes (Tools tab)
     decoy_presets: Vec<(String, bool)>,
@@ -214,9 +283,28 @@ pub struct CMonApp {
     // Startup options (persisted to ~/.config/cmon/settings.json)
     use_default_proxy: bool,
     random_hwid_on_startup: bool,
+    enable_mitm_on_startup: bool,
     hide_wine_exports: bool,
     fake_vm: bool,
     fake_wine: bool,
+
+    // Fake Discord (Tools tab) — spawns Discord.exe serving \\.\pipe\discord-ipc-0/1
+    fake_discord: bool,
+    fake_discord_user: String,
+    fake_discord_id: String,
+    fake_discord_token: String,
+    dump_mem_dll: bool,
+    clean_mem_dll: bool,
+    discord_log_path: Option<PathBuf>,
+    discord_log_offset: u64,
+    discord_call_count: usize,
+    discord_last_msg: String,
+
+    // PC Trust honeypot (Tools tab) — decoy Chrome/Edge profiles & personal-PC processes
+    pc_trust: bool,
+    pc_trust_presets: Vec<(String, bool)>,
+    pc_trust_hits: usize,
+    pc_trust_last_msg: String,
 
     // Plugins (Tools tab) — mitmweb with optional upstream proxy chaining
     mitm_enabled: bool,
@@ -294,7 +382,9 @@ impl CMonApp {
             proxy_testing: false,
             proxy_rx: None,
             fake_debugger: false,
-            block_screenshot: false,
+            insecure_tls: false,
+            block_screenshot: true,
+            trace_children: false,
             running: false,
             run_exit_code: None,
             run_rx: None,
@@ -315,6 +405,7 @@ impl CMonApp {
             follow_filter: String::new(),
             errors_only: false,
             has_buf_only: false,
+            hide_dll_callers: false,
             hidden_apis: HashSet::new(),
             hidden_callers: HashSet::new(),
             hidden_dlls: HashSet::new(),
@@ -349,6 +440,9 @@ impl CMonApp {
             reg_sys_product: "System Product Name".into(),
             reg_board_product: "PRIME B660M-A".into(),
             reg_bios_version: "2403".into(),
+            reg_profiles: Vec::new(),
+            reg_profile_name_input: String::new(),
+            default_reg_profile: None,
             decoy_presets: vec![
                 ("cs2.exe".into(), false),
                 ("FiveM.exe".into(), false),
@@ -368,9 +462,31 @@ impl CMonApp {
             dirty_summary: true,
             use_default_proxy: false,
             random_hwid_on_startup: false,
+            enable_mitm_on_startup: false,
             hide_wine_exports: true,
             fake_vm: false,
             fake_wine: false,
+            fake_discord: false,
+            fake_discord_user: "cmon_user".into(),
+            fake_discord_id: "123456789012345678".into(),
+            fake_discord_token: "CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN123456".into(),
+            dump_mem_dll: true,
+            clean_mem_dll: true,
+            discord_log_path: None,
+            discord_log_offset: 0,
+            discord_call_count: 0,
+            discord_last_msg: String::new(),
+            pc_trust: false,
+            pc_trust_presets: vec![
+                ("chrome.exe".into(), true),
+                ("msedge.exe".into(), true),
+                ("OneDrive.exe".into(), true),
+                ("Spotify.exe".into(), true),
+                ("Steam.exe".into(), true),
+                ("Telegram.exe".into(), true),
+            ],
+            pc_trust_hits: 0,
+            pc_trust_last_msg: String::new(),
             mitm_enabled: false,
             mitm_port: "8080".into(),
             mitm_web_port: "8081".into(),
@@ -409,6 +525,7 @@ impl CMonApp {
         };
 
         app.load_startup_settings();
+        app.reg_profiles = Self::load_reg_profiles();
         if app.use_default_proxy {
             if let Some(first) = app.saved_proxies.first() {
                 app.proxy_url = first.clone();
@@ -417,6 +534,15 @@ impl CMonApp {
         if app.random_hwid_on_startup {
             app.randomize_reg_profile();
             app.apply_reg_profile = true;
+        } else if let Some(def_name) = app.default_reg_profile.clone() {
+            if let Some(prof) = app.reg_profiles.iter().find(|p| p.name == def_name).cloned() {
+                app.apply_reg_profile_struct(&prof);
+                app.apply_reg_profile = true;
+            }
+        }
+        if app.enable_mitm_on_startup {
+            app.mitm_enabled = true;
+            app.start_mitmweb();
         }
 
         if let Some(p) = initial_trace {
@@ -446,6 +572,9 @@ impl CMonApp {
             if let Some(b) = v.get("random_hwid_on_startup").and_then(|x| x.as_bool()) {
                 self.random_hwid_on_startup = b;
             }
+            if let Some(b) = v.get("enable_mitm_on_startup").and_then(|x| x.as_bool()) {
+                self.enable_mitm_on_startup = b;
+            }
             if let Some(b) = v.get("hide_wine_exports").and_then(|x| x.as_bool()) {
                 self.hide_wine_exports = b;
             }
@@ -454,6 +583,72 @@ impl CMonApp {
             }
             if let Some(b) = v.get("fake_wine").and_then(|x| x.as_bool()) {
                 self.fake_wine = b;
+            }
+            if let Some(b) = v.get("fake_discord").and_then(|x| x.as_bool()) {
+                self.fake_discord = b;
+            }
+            if let Some(s) = v.get("fake_discord_user").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_user = s.trim().to_string();
+                }
+            }
+            if let Some(s) = v.get("fake_discord_id").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_id = s.trim().to_string();
+                }
+            }
+            if let Some(s) = v.get("fake_discord_token").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_token = s.trim().to_string();
+                }
+            }
+            if let Some(b) = v.get("dump_mem_dll").and_then(|x| x.as_bool()) {
+                self.dump_mem_dll = b;
+            }
+            if let Some(b) = v.get("clean_mem_dll").and_then(|x| x.as_bool()) {
+                self.clean_mem_dll = b;
+            }
+            if let Some(b) = v.get("pc_trust").and_then(|x| x.as_bool()) {
+                self.pc_trust = b;
+            }
+            if let Some(arr) = v.get("pc_trust_apps").and_then(|x| x.as_array()) {
+                let chosen: HashSet<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                    .collect();
+                for (name, on) in &mut self.pc_trust_presets {
+                    *on = chosen.contains(&name.to_lowercase());
+                }
+            }
+            if let Some(arr) = v.get("enabled_decoys").and_then(|x| x.as_array()) {
+                let chosen: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect();
+                for (_, on) in &mut self.decoy_presets {
+                    *on = false;
+                }
+                for name in chosen {
+                    if let Some((_, on)) = self
+                        .decoy_presets
+                        .iter_mut()
+                        .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+                    {
+                        *on = true;
+                    } else {
+                        self.decoy_presets.push((name, true));
+                    }
+                }
+            }
+            if let Some(b) = v.get("trace_children").and_then(|x| x.as_bool()) {
+                self.trace_children = b;
+            }
+            if let Some(b) = v.get("block_screenshot").and_then(|x| x.as_bool()) {
+                self.block_screenshot = b;
+            }
+            if let Some(s) = v.get("default_reg_profile").and_then(|x| x.as_str()) {
+                let t = s.trim();
+                self.default_reg_profile = if t.is_empty() { None } else { Some(t.to_string()) };
             }
         }
     }
@@ -466,9 +661,22 @@ impl CMonApp {
             let obj = serde_json::json!({
                 "use_default_proxy": self.use_default_proxy,
                 "random_hwid_on_startup": self.random_hwid_on_startup,
+                "enable_mitm_on_startup": self.enable_mitm_on_startup,
                 "hide_wine_exports": self.hide_wine_exports,
                 "fake_vm": self.fake_vm,
                 "fake_wine": self.fake_wine,
+                "fake_discord": self.fake_discord,
+                "fake_discord_user": self.fake_discord_user,
+                "fake_discord_id": self.fake_discord_id,
+                "fake_discord_token": self.fake_discord_token,
+                "dump_mem_dll": self.dump_mem_dll,
+                "clean_mem_dll": self.clean_mem_dll,
+                "pc_trust": self.pc_trust,
+                "pc_trust_apps": self.pc_trust_presets.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                "enabled_decoys": self.decoy_presets.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                "trace_children": self.trace_children,
+                "block_screenshot": self.block_screenshot,
+                "default_reg_profile": self.default_reg_profile,
             });
             let _ = std::fs::write(p, serde_json::to_string_pretty(&obj).unwrap_or_default());
         }
@@ -477,6 +685,57 @@ impl CMonApp {
     fn proxies_file() -> Option<PathBuf> {
         let home = std::env::var_os("HOME")?;
         Some(PathBuf::from(home).join(".config/cmon/proxies.txt"))
+    }
+
+    fn reg_profiles_file() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".config/cmon/reg_profiles.json"))
+    }
+
+    fn load_reg_profiles() -> Vec<RegProfile> {
+        let Some(p) = Self::reg_profiles_file() else {
+            return Vec::new();
+        };
+        let Ok(content) = std::fs::read_to_string(p) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<RegProfile>>(&content).unwrap_or_default()
+    }
+
+    fn save_reg_profiles(&self) {
+        if let Some(p) = Self::reg_profiles_file() {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&self.reg_profiles) {
+                let _ = std::fs::write(p, json);
+            }
+        }
+    }
+
+    fn snapshot_reg_profile(&self, name: String) -> RegProfile {
+        RegProfile {
+            name,
+            machine_guid: self.reg_machine_guid.clone(),
+            product_id: self.reg_product_id.clone(),
+            computer_name: self.reg_computer_name.clone(),
+            bios_vendor: self.reg_bios_vendor.clone(),
+            sys_manufacturer: self.reg_sys_manufacturer.clone(),
+            sys_product: self.reg_sys_product.clone(),
+            board_product: self.reg_board_product.clone(),
+            bios_version: self.reg_bios_version.clone(),
+        }
+    }
+
+    fn apply_reg_profile_struct(&mut self, p: &RegProfile) {
+        self.reg_machine_guid = p.machine_guid.clone();
+        self.reg_product_id = p.product_id.clone();
+        self.reg_computer_name = p.computer_name.clone();
+        self.reg_bios_vendor = p.bios_vendor.clone();
+        self.reg_sys_manufacturer = p.sys_manufacturer.clone();
+        self.reg_sys_product = p.sys_product.clone();
+        self.reg_board_product = p.board_product.clone();
+        self.reg_bios_version = p.bios_version.clone();
     }
 
     fn load_saved_proxies() -> Vec<String> {
@@ -880,10 +1139,17 @@ impl CMonApp {
 \"SystemProductName\"=\"{}\"\r\n\
 \"BaseBoardProduct\"=\"{}\"\r\n\
 \"BIOSVersion\"=\"{}\"\r\n\r\n\
+[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SystemInformation]\r\n\
+\"SystemManufacturer\"=\"{}\"\r\n\
+\"SystemProductName\"=\"{}\"\r\n\
+\"BIOSVendor\"=\"{}\"\r\n\
+\"BIOSVersion\"=\"{}\"\r\n\r\n\
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Disk\\Enum]\r\n\
 \"0\"=\"SCSI\\\\Disk&Ven_NVMe&Prod_{}\\\\4&1a2b3c4d&0&000000\"\r\n\
 \"Count\"=dword:00000001\r\n\
-\"NextInstance\"=dword:00000001\r\n",
+\"NextInstance\"=dword:00000001\r\n\r\n\
+[HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\Scsi\\Scsi Port 0\\Scsi Bus 0\\Target Id 0\\Logical Unit Id 0]\r\n\
+\"Identifier\"=\"{}\"\r\n",
             esc(&self.reg_machine_guid),
             esc(&self.reg_product_id),
             esc(&self.reg_computer_name),
@@ -893,12 +1159,19 @@ impl CMonApp {
             esc(if self.fake_vm { "VirtualBox" } else { &self.reg_sys_product }),
             esc(if self.fake_vm { "VirtualBox" } else { &self.reg_board_product }),
             esc(if self.fake_vm { "VBOX   - 1" } else { &self.reg_bios_version }),
+            esc(if self.fake_vm { "innotek GmbH" } else { &self.reg_sys_manufacturer }),
+            esc(if self.fake_vm { "VirtualBox" } else { &self.reg_sys_product }),
+            esc(if self.fake_vm { "innotek GmbH" } else { &self.reg_bios_vendor }),
+            esc(if self.fake_vm { "VBOX   - 1" } else { &self.reg_bios_version }),
             esc(if self.fake_vm { "VBOX_HARDDISK" } else { "Samsung_SSD_980" }),
+            esc(if self.fake_vm { "VBOX HARDDISK" } else { "Samsung SSD 980 PRO" }),
         );
         if self.fake_vm {
             txt.push_str(
                 "\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\vioserial]\r\n\
 \"DisplayName\"=\"VirtIO Serial Driver\"\r\n\r\n\
+[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\vioscsi]\r\n\
+\"DisplayName\"=\"VirtIO SCSI Driver\"\r\n\r\n\
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\VBoxGuest]\r\n\
 \"DisplayName\"=\"VirtualBox Guest Driver\"\r\n\r\n\
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\vmtools]\r\n\
@@ -974,6 +1247,7 @@ impl CMonApp {
             self.proxy_url.trim().to_string()
         };
         let fake_debugger = self.fake_debugger;
+        let insecure_tls = self.insecure_tls;
         let block_screenshot = self.block_screenshot;
         let reg_path = if self.apply_reg_profile || self.fake_vm {
             let p = std::env::temp_dir().join(format!("cmon-reg-{}.reg", std::process::id()));
@@ -1004,16 +1278,31 @@ impl CMonApp {
             filter: if filter.is_empty() { None } else { Some(filter) },
             exclude: None,
             include_ntdll: false,
-            trace_all: false,
+            trace_all: self.trace_children,
             use_dxvk: true,
             allow_net,
             show_display: true,
+            capture_terminal_stderr: true,
             use_xvfb: false,
             proxy_url: if proxy_url.is_empty() { None } else { Some(proxy_url) },
             reg_file: reg_path,
             fake_debugger,
+            insecure_tls,
             block_screenshot,
             fake_processes,
+            fake_discord: self.fake_discord,
+            fake_discord_user: self.fake_discord_user.clone(),
+            fake_discord_id: self.fake_discord_id.clone(),
+            fake_discord_token: self.fake_discord_token.clone(),
+            dump_mem_dll: self.dump_mem_dll,
+            clean_mem_dll: self.clean_mem_dll,
+            pc_trust: self.pc_trust,
+            pc_trust_apps: self
+                .pc_trust_presets
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(n, _)| n.clone())
+                .collect(),
             mitm_ca_cert,
             mock_cert: if self.mock_cert_enabled && !self.mock_cert_path.trim().is_empty() {
                 let p = PathBuf::from(self.mock_cert_path.trim());
@@ -1047,6 +1336,12 @@ impl CMonApp {
         self.run_exit_code = None;
         self.cert_log_path = Some(PathBuf::from(format!("{}.certs.jsonl", log_path.display())));
         self.cert_log_offset = 0;
+        self.discord_log_path = log_path.parent().map(|p| p.join("discord_ipc.log"));
+        self.discord_log_offset = 0;
+        self.discord_call_count = 0;
+        self.discord_last_msg.clear();
+        self.pc_trust_hits = 0;
+        self.pc_trust_last_msg.clear();
         self.captured_certs.clear();
         self.synced_cert_hosts.clear();
         self.last_summary_update = Instant::now() - Duration::from_secs(1);
@@ -1135,22 +1430,18 @@ impl CMonApp {
                 let tx_err = tx.clone();
                 thread::spawn(move || {
                     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                        if line.contains("wrong ELF class: ELFCLASS64")
-                            || line.contains("openvrpaths.vrpath")
-                        {
-                            continue;
-                        } else if line.starts_with("wineserver: using ")
-                            || line.contains(":fixme:")
-                        {
-                            let _ = tx_err.send(RunEvent::Log(format!("[info] {}", line)));
-                        } else {
-                            let _ = tx_err.send(RunEvent::Log(format!("[err] {}", line)));
+                        if log_stderr(&tx_err, &line).is_err() {
+                            break;
                         }
                     }
                 });
             }
 
-            let status = child.wait();
+            let status = if let Some(log) = prep.terminal_log {
+                wait_with_terminal_log(&mut child, log, &tx)
+            } else {
+                child.wait()
+            };
             // Keep temp_prefix alive so the user can inspect/dump dropped files
             // until the next run or CMon Pro restart (cleanup_stale_prefixes removes it).
             let _ = prep.temp_prefix;
@@ -1212,6 +1503,37 @@ impl CMonApp {
                     buf_out: None,
                     buf_out_len: None,
                 };
+                // Detect Discord file/pipe lookups from trace events (not just discord_ipc.log)
+                let fn_l = pc.func.to_lowercase();
+                if fn_l.starts_with("createfile")
+                    || fn_l.starts_with("findfirstfile")
+                    || fn_l.starts_with("getfileattributes")
+                {
+                    if let Some(s) = pc.args.first().and_then(|a| a.s.as_deref()) {
+                        let sl = s.to_lowercase();
+                        if sl.contains("discord-ipc-")
+                            || sl.contains("\\discord\\")
+                            || sl.contains("\\discordptb\\")
+                            || sl.contains("\\discordcanary\\")
+                        {
+                            self.discord_call_count += 1;
+                            self.discord_last_msg = format!("{} {}", pc.func, s);
+                        }
+                        if sl.contains("\\google\\chrome\\")
+                            || sl.contains("\\microsoft\\edge\\")
+                            || sl.ends_with("\\cookies")
+                            || sl.ends_with("\\login data")
+                            || sl.ends_with("\\local state")
+                        {
+                            self.pc_trust_hits += 1;
+                            self.pc_trust_last_msg = format!("{} {}", pc.func, s);
+                            self.log_console(format!(
+                                "[ALERT][pc-trust] Target accessed {} ({})",
+                                s, pc.func
+                            ));
+                        }
+                    }
+                }
                 self.calls.push(Arc::new(pc));
             } else if ev.ev == "ret" {
                 if let Some(idx) = self.open_calls.remove(&(ev.pid, ev.id)) {
@@ -1295,6 +1617,40 @@ impl CMonApp {
         }
         if cert_probe_done {
             self.cert_probe_rx = None;
+        }
+        // Auto-tail Fake Discord named-pipe IPC events (discord_ipc.log) into Console.
+        if let Some(ref dp) = self.discord_log_path.clone() {
+            if dp.is_file() {
+                if let Ok(mut f) = std::fs::File::open(dp) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    if let Ok(meta) = f.metadata() {
+                        if meta.len() > self.discord_log_offset {
+                            let _ = f.seek(SeekFrom::Start(self.discord_log_offset));
+                            let mut chunk = String::new();
+                            if f.read_to_string(&mut chunk).is_ok() {
+                                if let Some(last_nl) = chunk.rfind('\n') {
+                                    let complete = &chunk[..=last_nl];
+                                    self.discord_log_offset += complete.len() as u64;
+                                    for line in complete.lines() {
+                                        let trimmed = line.trim();
+                                        if !trimmed.is_empty() {
+                                            if trimmed.contains("CONNECT")
+                                                || trimmed.contains("HANDSHAKE")
+                                                || trimmed.contains("CMD:")
+                                                || trimmed.contains("PING")
+                                            {
+                                                self.discord_call_count += 1;
+                                                self.discord_last_msg = trimmed.to_string();
+                                            }
+                                            self.log_console(format!("[discord] {}", trimmed));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Auto-tail real server certificates logged passively by winhttp.dll (CMON_CERT_REPORT_LOG).
         if let Some(ref cp) = self.cert_log_path.clone() {
@@ -1563,8 +1919,13 @@ impl CMonApp {
             ui.label("DLLs:");
             ui.add(TextEdit::singleline(&mut self.dll_filter).desired_width(170.0));
             ui.checkbox(&mut self.allow_net, "Net");
-            ui.checkbox(&mut self.fake_debugger, "Fake Debugger");
-            ui.checkbox(&mut self.block_screenshot, "Block Screenshot");
+            if ui
+                .checkbox(&mut self.trace_children, "Trace Children")
+                .on_hover_text("Also trace child processes spawned with a different .exe name (disables CMON_TARGET filter)")
+                .changed()
+            {
+                self.save_startup_settings();
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge_col = if self.running {
@@ -1854,6 +2215,9 @@ impl CMonApp {
                                 .strong()
                                 .color(COL_API),
                         );
+                        if ui.small_button("Copy Fn").clicked() {
+                            ui.ctx().copy_text(c.full_name());
+                        }
                         if ui.small_button("Copy All").clicked() {
                             let mut txt = format!(
                                 "#{} {}({}) from {} ({}) -> {} gle={} {}us",
@@ -1888,7 +2252,7 @@ impl CMonApp {
                                 .monospace()
                                 .color(COL_CALLER),
                         );
-                        if ui.small_button("Copy").clicked() {
+                        if ui.small_button("Copy Module").clicked() {
                             ui.ctx().copy_text(c.caller_mod.clone());
                         }
                     });
@@ -1899,7 +2263,7 @@ impl CMonApp {
                                 .size(11.5)
                                 .color(COL_DIM),
                         );
-                        if ui.small_button("Copy").clicked() {
+                        if ui.small_button("Copy Addr").clicked() {
                             ui.ctx().copy_text(c.caller.clone());
                         }
                     });
@@ -2105,6 +2469,18 @@ impl CMonApp {
         if self.has_buf_only && c.buf_in.is_none() && c.buf_out.is_none() {
             return false;
         }
+        if self.hide_dll_callers {
+            let caller_mod_name = c
+                .caller_mod
+                .split('+')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if caller_mod_name.is_empty() || caller_mod_name.ends_with(".dll") {
+                return false;
+            }
+        }
         if !self.hidden_apis.is_empty() && self.hidden_apis.contains(&c.full_name().to_lowercase()) {
             return false;
         }
@@ -2189,7 +2565,7 @@ impl CMonApp {
         let mut hidden_t: Vec<u32> = self.hidden_tids.iter().copied().collect();
         hidden_t.sort_unstable();
         let key = format!(
-            "{}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+            "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
             self.search,
             self.caller_filter,
             self.dll_col_filter,
@@ -2198,6 +2574,7 @@ impl CMonApp {
             self.tid_filter,
             self.errors_only,
             self.has_buf_only,
+            self.hide_dll_callers,
             hidden_a,
             hidden_c,
             hidden_d,
@@ -2212,7 +2589,7 @@ impl CMonApp {
         if self.search.is_empty() && self.caller_filter.is_empty()
             && self.dll_col_filter.is_empty() && self.api_filter.is_empty()
             && self.follow_filter.is_empty() && self.tid_filter.is_none()
-            && !self.errors_only && !self.has_buf_only
+            && !self.errors_only && !self.has_buf_only && !self.hide_dll_callers
             && hidden_a.is_empty() && hidden_c.is_empty()
             && hidden_d.is_empty() && hidden_t.is_empty()
         {
@@ -2274,6 +2651,8 @@ impl CMonApp {
             );
             ui.checkbox(&mut self.errors_only, "Errors");
             ui.checkbox(&mut self.has_buf_only, "Buffers");
+            ui.checkbox(&mut self.hide_dll_callers, "Process only")
+                .on_hover_text("Hide calls made by DLLs (e.g. WINHTTP.dll+0x...) and show only calls from the target executable itself");
             ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
             let rule_count = self.hidden_apis.len()
                 + self.hidden_callers.len()
@@ -2296,6 +2675,7 @@ impl CMonApp {
                 self.follow_filter.clear();
                 self.errors_only = false;
                 self.has_buf_only = false;
+                self.hide_dll_callers = false;
                 self.hidden_apis.clear();
                 self.hidden_callers.clear();
                 self.hidden_dlls.clear();
@@ -2811,6 +3191,8 @@ impl CMonApp {
                                 "[DELETED] "
                             } else if fname.contains("_ovr_") {
                                 "[OVERWRITTEN] "
+                            } else if fname.contains("_mem_") {
+                                "[MEMDUMP] "
                             } else {
                                 "[SNAP] "
                             };
@@ -3061,11 +3443,15 @@ impl CMonApp {
             .id_salt("tools_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new("Startup & Protection").strong().size(15.0).color(COL_ACCENT),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
         ui.label(
             RichText::new("Startup Options")
                 .strong()
-                .size(16.0)
-                .color(COL_ACCENT),
+                .color(COL_CALLER),
         );
         ui.group(|ui| {
             let mut changed = false;
@@ -3089,6 +3475,15 @@ impl CMonApp {
             }
             if ui
                 .checkbox(
+                    &mut self.enable_mitm_on_startup,
+                    "Enable mitmweb on start (auto-starts mitmweb chained to default proxy)",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(
                     &mut self.hide_wine_exports,
                     "Hide ntdll.dll Wine exports (only target .exe)",
                 )
@@ -3098,17 +3493,8 @@ impl CMonApp {
             }
             if ui
                 .checkbox(
-                    &mut self.fake_vm,
-                    "Fake VM (inject VirtualBox / VMware / vioserial registry flags)",
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.fake_wine,
-                    "Fake Wine (expose 100% Wine exports/flags to target)",
+                    &mut self.block_screenshot,
+                    "Block Screenshot (return black image on screen capture)",
                 )
                 .changed()
             {
@@ -3124,8 +3510,84 @@ impl CMonApp {
             );
         });
         ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Dropped Files / Memory Dump")
+                .strong()
+                .color(COL_CALLER),
+        );
+        ui.group(|ui| {
+            let mut df_changed = false;
+            if ui
+                .checkbox(
+                    &mut self.dump_mem_dll,
+                    "Dump DLL from VirtualAlloc / VirtualProtect memory",
+                )
+                .on_hover_text("Automatically dump large executable private allocations and unbacked LoadLibrary callers into Dropped Files ([MEMDUMP])")
+                .changed()
+            {
+                df_changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.clean_mem_dll,
+                    "Clean DLL from dumped memory (fix sections, ImageBase & IAT)",
+                )
+                .on_hover_text("Realign section raw offsets to VirtualAddress, update ImageBase to allocation base, and reset IAT FirstThunk <- OriginalFirstThunk")
+                .changed()
+            {
+                df_changed = true;
+            }
+            if df_changed {
+                self.save_startup_settings();
+            }
+        });
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Trigger Detection")
+                .strong()
+                .color(COL_CALLER),
+        );
+        ui.group(|ui| {
+            let mut trig_changed = false;
+            if ui
+                .checkbox(
+                    &mut self.fake_vm,
+                    "Fake VM (inject VirtualBox / VMware / vioserial registry flags)",
+                )
+                .changed()
+            {
+                trig_changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.fake_wine,
+                    "Fake Wine (expose 100% Wine exports/flags to target)",
+                )
+                .changed()
+            {
+                trig_changed = true;
+            }
+            ui.checkbox(
+                &mut self.fake_debugger,
+                "Fake Debugger (return TRUE from IsDebuggerPresent to trigger anti-debug)",
+            );
+            if trig_changed {
+                self.save_startup_settings();
+            }
+            ui.label(
+                RichText::new("Intentionally exposes analysis flags to test how the target reacts.")
+                    .small()
+                    .color(COL_DIM),
+            );
+        });
+        ui.add_space(10.0);
+        });
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(
+            RichText::new("Network & TLS Diagnosis").strong().size(15.0).color(COL_ACCENT),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
 
         // Plugins section (mitmweb)
         let mitm_running = self
@@ -3142,8 +3604,7 @@ impl CMonApp {
         ui.label(
             RichText::new("Plugins")
                 .strong()
-                .size(16.0)
-                .color(COL_ACCENT),
+                .color(COL_CALLER),
         );
         ui.group(|ui| {
             ui.horizontal(|ui| {
@@ -3316,6 +3777,11 @@ impl CMonApp {
                 );
             });
             ui.horizontal(|ui| {
+                ui.checkbox(&mut self.insecure_tls, "Insecure TLS").on_hover_text(
+                    "Accept untrusted/incomplete server certificate chains (WinHTTP 12045)",
+                );
+            });
+            ui.horizontal(|ui| {
                 ui.label("Host[:port]:");
                 ui.add(
                     TextEdit::singleline(&mut self.cert_probe_target)
@@ -3460,14 +3926,168 @@ impl CMonApp {
             }
         });
         ui.add_space(10.0);
+        });
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(
+            RichText::new("Honeypots & Decoys").strong().size(15.0).color(COL_ACCENT),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+
+        ui.label(
+            RichText::new("Create PC Trust (Honeypot)")
+                .strong()
+                .color(COL_CALLER),
+        );
+        ui.label(
+            RichText::new("Populates decoy personal-PC processes (chrome.exe, msedge.exe, OneDrive.exe, Spotify.exe, Steam.exe, Telegram.exe) and fake Chrome/Edge canary profiles (Cookies, Login Data, History, Local State) inside the sandbox to catch credential/cookie stealers.")
+                .small()
+                .color(COL_DIM),
+        );
+        ui.group(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.pc_trust,
+                    "Enable Create PC Trust (Chrome/Edge canary profiles + selected apps)",
+                )
+                .changed()
+            {
+                self.save_startup_settings();
+            }
+            let mut pc_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                for (name, enabled) in &mut self.pc_trust_presets {
+                    if ui
+                        .checkbox(enabled, RichText::new(name.as_str()).monospace())
+                        .changed()
+                    {
+                        pc_changed = true;
+                    }
+                }
+            });
+            if pc_changed {
+                self.save_startup_settings();
+            }
+            if self.pc_trust {
+                let armed_apps: Vec<&str> = self
+                    .pc_trust_presets
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                ui.label(
+                    RichText::new(format!(
+                        "Armed: {} + Chrome/Edge Cookies, Login Data, History, Local State",
+                        if armed_apps.is_empty() {
+                            "profiles only".into()
+                        } else {
+                            armed_apps.join(", ")
+                        }
+                    ))
+                        .monospace()
+                        .small()
+                        .color(COL_RET),
+                );
+                let hit_col = if self.pc_trust_hits > 0 { COL_ERR } else { COL_DIM };
+                let hit_txt = if self.pc_trust_hits > 0 {
+                    format!(
+                        "Stealer / Profile Access Detected: YES ({} events) | Last: {}",
+                        self.pc_trust_hits, self.pc_trust_last_msg
+                    )
+                } else {
+                    "Stealer / Profile Access Detected: none yet".into()
+                };
+                ui.label(RichText::new(hit_txt).monospace().small().color(hit_col));
+            }
+        });
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.label(
+            RichText::new("Fake Discord (RPC Pipe)")
+                .strong()
+                .color(COL_CALLER),
+        );
+        ui.label(
+            RichText::new("Spawns a fake Discord.exe inside the sandbox with a Chrome_WidgetWin_1 \"Discord\" window and named pipes \\\\.\\pipe\\discord-ipc-0 / discord-ipc-1. Logs all RPC frames live to the Console tab.")
+                .small()
+                .color(COL_DIM),
+        );
+        ui.group(|ui| {
+            let mut d_changed = false;
+            if ui
+                .checkbox(
+                    &mut self.fake_discord,
+                    "Enable Fake Discord (Discord.exe + \\\\.\\pipe\\discord-ipc-0 / 1)",
+                )
+                .changed()
+            {
+                d_changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Username:");
+                if ui
+                    .add(TextEdit::singleline(&mut self.fake_discord_user).desired_width(150.0))
+                    .changed()
+                {
+                    d_changed = true;
+                }
+                ui.label("User ID:");
+                if ui
+                    .add(TextEdit::singleline(&mut self.fake_discord_id).desired_width(180.0))
+                    .changed()
+                {
+                    d_changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Fake Token:");
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut self.fake_discord_token)
+                            .hint_text("CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN")
+                            .desired_width(360.0),
+                    )
+                    .changed()
+                {
+                    d_changed = true;
+                }
+            });
+            if d_changed {
+                self.save_startup_settings();
+            }
+            if self.fake_discord {
+                ui.label(
+                    RichText::new(format!(
+                        "Armed: Discord.exe (user=\"{}\", id={}) + LevelDB token/email/phone canaries → \\\\.\\pipe\\discord-ipc-0..9",
+                        self.fake_discord_user, self.fake_discord_id
+                    ))
+                    .monospace()
+                    .small()
+                    .color(COL_RET),
+                );
+                let hit_col = if self.discord_call_count > 0 { COL_RET } else { COL_DIM };
+                let hit_txt = if self.discord_call_count > 0 {
+                    format!(
+                        "App called Fake Discord: YES ({} events) | Last: {}",
+                        self.discord_call_count,
+                        self.discord_last_msg
+                    )
+                } else {
+                    "App called Fake Discord: no calls yet".into()
+                };
+                ui.label(RichText::new(hit_txt).monospace().small().color(hit_col));
+            }
+        });
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
 
         ui.label(
             RichText::new("Fake Processes (Injectable Decoys)")
                 .strong()
-                .size(16.0)
-                .color(COL_ACCENT),
+                .color(COL_CALLER),
         );
         ui.label(
             RichText::new("Spawns harmless decoy .exe processes inside the isolated sandbox so any OpenProcess / VirtualAllocEx / WriteProcessMemory / CreateRemoteThread calls targeting them are recorded live.")
@@ -3475,9 +4095,15 @@ impl CMonApp {
                 .color(COL_DIM),
         );
         ui.group(|ui| {
+            let mut decoy_changed = false;
             ui.horizontal_wrapped(|ui| {
                 for (name, enabled) in &mut self.decoy_presets {
-                    ui.checkbox(enabled, RichText::new(name.as_str()).monospace());
+                    if ui
+                        .checkbox(enabled, RichText::new(name.as_str()).monospace())
+                        .changed()
+                    {
+                        decoy_changed = true;
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -3503,14 +4129,19 @@ impl CMonApp {
                             self.decoy_presets.push((n, true));
                         }
                         self.decoy_custom_input.clear();
+                        decoy_changed = true;
                     }
                 }
                 if ui.small_button("Disable All").clicked() {
                     for (_, on) in &mut self.decoy_presets {
                         *on = false;
                     }
+                    decoy_changed = true;
                 }
             });
+            if decoy_changed {
+                self.save_startup_settings();
+            }
             let active_decoys: Vec<&str> = self
                 .decoy_presets
                 .iter()
@@ -3526,18 +4157,16 @@ impl CMonApp {
                 );
             }
         });
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        });
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(
+            RichText::new("Sandbox Registry Profile").strong().size(15.0).color(COL_ACCENT),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
 
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Sandbox Registry Profile")
-                    .strong()
-                    .size(16.0)
-                    .color(COL_ACCENT),
-            );
-            ui.separator();
             ui.checkbox(&mut self.apply_reg_profile, "Apply on Run");
             if ui.button("Randomize All").clicked() {
                 self.randomize_reg_profile();
@@ -3562,6 +4191,111 @@ impl CMonApp {
                 .color(COL_DIM),
         );
         ui.separator();
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Default / Backup Profiles").strong().color(COL_CALLER));
+                if let Some(ref def) = self.default_reg_profile {
+                    ui.label(
+                        RichText::new(format!("(Default: {})", def))
+                            .small()
+                            .monospace()
+                            .color(COL_RET),
+                    );
+                } else {
+                    ui.label(RichText::new("(No default set)").small().color(COL_DIM));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                ui.add(
+                    TextEdit::singleline(&mut self.reg_profile_name_input)
+                        .hint_text("e.g. pc-backup-1")
+                        .desired_width(180.0),
+                );
+                if ui.button("Backup / Save").clicked() {
+                    let name = self.reg_profile_name_input.trim().to_string();
+                    if !name.is_empty() {
+                        let snap = self.snapshot_reg_profile(name.clone());
+                        if let Some(existing) = self.reg_profiles.iter_mut().find(|p| p.name == name) {
+                            *existing = snap;
+                        } else {
+                            self.reg_profiles.push(snap);
+                        }
+                        self.save_reg_profiles();
+                        self.log_console(format!("[tools] Saved registry profile '{}'", name));
+                    }
+                }
+            });
+            if !self.reg_profiles.is_empty() {
+                ui.add_space(4.0);
+                let mut load_prof: Option<RegProfile> = None;
+                let mut set_def: Option<String> = None;
+                let mut clear_def = false;
+                let mut del_name: Option<String> = None;
+                for prof in &self.reg_profiles {
+                    let is_def = self.default_reg_profile.as_deref() == Some(prof.name.as_str());
+                    ui.horizontal(|ui| {
+                        let label = if is_def {
+                            format!("★ {}", prof.name)
+                        } else {
+                            prof.name.clone()
+                        };
+                        ui.label(
+                            RichText::new(label)
+                                .monospace()
+                                .strong()
+                                .color(if is_def { COL_RET } else { COL_API }),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} | {}", prof.computer_name, prof.machine_guid))
+                                .small()
+                                .monospace()
+                                .color(COL_DIM),
+                        );
+                        if ui.small_button("Load").clicked() {
+                            load_prof = Some(prof.clone());
+                        }
+                        if is_def {
+                            if ui.small_button("Unset Default").clicked() {
+                                clear_def = true;
+                            }
+                        } else if ui.small_button("Set Default").clicked() {
+                            set_def = Some(prof.name.clone());
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            del_name = Some(prof.name.clone());
+                        }
+                    });
+                }
+                if let Some(p) = load_prof {
+                    self.apply_reg_profile_struct(&p);
+                    self.reg_profile_name_input = p.name.clone();
+                    self.apply_reg_profile = true;
+                    self.log_console(format!("[tools] Loaded registry profile '{}'", p.name));
+                }
+                if let Some(name) = set_def {
+                    self.default_reg_profile = Some(name.clone());
+                    self.save_startup_settings();
+                    self.log_console(format!("[tools] Default registry profile set to '{}'", name));
+                }
+                if clear_def {
+                    self.default_reg_profile = None;
+                    self.save_startup_settings();
+                    self.log_console("[tools] Cleared default registry profile");
+                }
+                if let Some(name) = del_name {
+                    self.reg_profiles.retain(|p| p.name != name);
+                    self.save_reg_profiles();
+                    if self.default_reg_profile.as_deref() == Some(name.as_str()) {
+                        self.default_reg_profile = None;
+                        self.save_startup_settings();
+                    }
+                    self.log_console(format!("[tools] Deleted registry profile '{}'", name));
+                }
+            }
+        });
 
         ui.add_space(6.0);
         // Hardware Registry Profile fields (inside outer tools_scroll)
@@ -3613,10 +4347,14 @@ impl CMonApp {
                     ui.add(TextEdit::singleline(&mut self.reg_bios_version).desired_width(340.0));
                 });
             });
-            ui.add_space(10.0);
-            ui.label(RichText::new("Preview (.reg)").strong().size(12.0));
-            ui.label(RichText::new(self.build_reg_text()).monospace().size(11.5).color(COL_DIM));
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(RichText::new("Preview (.reg)").strong().size(12.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(self.build_reg_text()).monospace().size(11.5).color(COL_DIM));
+                });
         }
+        });
         });
     }
 

@@ -8,6 +8,7 @@ USE_DXVK=1
 ALLOW_NET=1
 SHOW_DISPLAY=1
 FAKE_DEBUGGER=0
+INSECURE_TLS=0
 BLOCK_SCREENSHOT=0
 PROXY_URL=""
 MOCK_CERT=""
@@ -65,6 +66,7 @@ while [ $# -gt 0 ]; do
         --reg) REG_FILE="$(realpath "$2")"; shift 2 ;;
         --no-display) SHOW_DISPLAY=0; shift ;;
         --fake-debugger) FAKE_DEBUGGER=1; shift ;;
+        --insecure-tls) INSECURE_TLS=1; shift ;;
         --block-screenshot) BLOCK_SCREENSHOT=1; shift ;;
         --xvfb) USE_XVFB=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -232,6 +234,9 @@ if [ "$INCLUDE_NTDLL" -eq 1 ]; then
 fi
 if [ "$FAKE_DEBUGGER" -eq 1 ]; then
     BWRAP_ARGS+=(--setenv CMON_FAKE_DEBUGGER "1")
+fi
+if [ "$INSECURE_TLS" -eq 1 ]; then
+    BWRAP_ARGS+=(--setenv CMON_INSECURE_TLS "1")
 fi
 if [ "$BLOCK_SCREENSHOT" -eq 1 ]; then
     BWRAP_ARGS+=(--setenv CMON_BLOCK_SCREENSHOT "1")

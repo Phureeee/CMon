@@ -16,12 +16,22 @@ pub struct RunConfig {
     pub use_dxvk: bool,
     pub allow_net: bool,
     pub show_display: bool,
+    pub capture_terminal_stderr: bool,
     pub use_xvfb: bool,
     pub proxy_url: Option<String>,
     pub reg_file: Option<PathBuf>,
     pub fake_debugger: bool,
+    pub insecure_tls: bool,
     pub block_screenshot: bool,
     pub fake_processes: Vec<String>,
+    pub fake_discord: bool,
+    pub fake_discord_user: String,
+    pub fake_discord_id: String,
+    pub fake_discord_token: String,
+    pub dump_mem_dll: bool,
+    pub clean_mem_dll: bool,
+    pub pc_trust: bool,
+    pub pc_trust_apps: Vec<String>,
     pub mitm_ca_cert: Option<PathBuf>,
     pub mock_cert: Option<PathBuf>,
     pub mock_certs: Vec<(String, PathBuf)>,
@@ -44,12 +54,29 @@ impl Default for RunConfig {
             use_dxvk: true,
             allow_net: true,
             show_display: true,
+            capture_terminal_stderr: false,
             use_xvfb: false,
             proxy_url: None,
             reg_file: None,
             fake_debugger: false,
+            insecure_tls: false,
             block_screenshot: false,
             fake_processes: Vec::new(),
+            fake_discord: false,
+            fake_discord_user: "cmon_user".into(),
+            fake_discord_id: "123456789012345678".into(),
+            fake_discord_token: "CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN123456".into(),
+            dump_mem_dll: true,
+            clean_mem_dll: true,
+            pc_trust: false,
+            pc_trust_apps: vec![
+                "chrome.exe".into(),
+                "msedge.exe".into(),
+                "OneDrive.exe".into(),
+                "Spotify.exe".into(),
+                "Steam.exe".into(),
+                "Telegram.exe".into(),
+            ],
             mitm_ca_cert: None,
             mock_cert: None,
             mock_certs: Vec::new(),
@@ -349,7 +376,39 @@ fn is_console_subsystem(path: &Path) -> bool {
     subsys == 3
 }
 
+// A terminal emulator attaches its child to a separate PTY. Keep stderr
+// independent of that screen and leave stdin and stdout on the PTY.
+pub struct TerminalLog {
+    dir: tempfile::TempDir,
+    pub reader: fs::File,
+}
+
+impl TerminalLog {
+    fn new() -> std::io::Result<Self> {
+        use rustix::fs::{mkfifoat, open, Mode, OFlags, CWD};
+        let dir = tempfile::Builder::new().prefix("cmon-console-").tempdir()?;
+        let path = dir.path().join("stderr");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        let reader = open(&path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?;
+        Ok(Self { dir, reader: reader.into() })
+    }
+}
+
+fn append_terminal_args(cmd: &mut Command, log: Option<&TerminalLog>, args: &[String]) {
+    // Keep the raw input mode used by conhost. Pass paths as positional parameters.
+    let tty = "stty -echo -icanon -icrnl min 1 time 0 2>/dev/null";
+    if let Some(log) = log {
+        cmd.arg(format!(r#"{tty}; log=$1; shift; exec bwrap "$@" 2>"$log""#))
+            .arg("_")
+            .arg(log.dir.path().join("stderr"));
+    } else {
+        cmd.arg(format!(r#"{tty}; exec bwrap "$@""#)).arg("_");
+    }
+    cmd.args(args);
+}
+
 pub struct PreparedRun {
+    pub terminal_log: Option<TerminalLog>,
     pub cmd: Command,
     pub prefix_dir: PathBuf,
     pub temp_prefix: Option<PathBuf>,
@@ -642,11 +701,23 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
     if cfg.fake_debugger {
         args.extend(["--setenv".into(), "CMON_FAKE_DEBUGGER".into(), "1".into()]);
     }
+    if cfg.insecure_tls {
+        args.extend(["--setenv".into(), "CMON_INSECURE_TLS".into(), "1".into()]);
+    }
+    if cfg.insecure_tls {
+        args.extend(["--setenv".into(), "CMON_INSECURE_TLS".into(), "1".into()]);
+    }
     if cfg.block_screenshot {
         args.extend(["--setenv".into(), "CMON_BLOCK_SCREENSHOT".into(), "1".into()]);
     }
     if cfg.hide_wine_exports {
         args.extend(["--setenv".into(), "CMON_HIDE_WINE_EXPORTS".into(), "1".into()]);
+    }
+    if cfg.dump_mem_dll {
+        args.extend(["--setenv".into(), "CMON_DUMP_MEM_DLL".into(), "1".into()]);
+    }
+    if cfg.clean_mem_dll {
+        args.extend(["--setenv".into(), "CMON_CLEAN_MEM_DLL".into(), "1".into()]);
     }
     if !cfg.mock_certs.is_empty() || cfg.mock_cert_sync {
         let mut cfg_text = String::new();
@@ -726,10 +797,11 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
             let _ = fs::copy(rp, prefix_dir.join("drive_c/cmon_profile.reg"));
             let mut rargs = args.clone();
             rargs.extend([
-                "/proton/bin/wine".into(),
-                "regedit".into(),
-                "/s".into(),
-                "C:\\cmon_profile.reg".into(),
+                "--unsetenv".into(),
+                "CMON_TRACE".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "/proton/bin/wine regedit /s 'C:\\cmon_profile.reg' && /proton/bin/wineserver -w".into(),
             ]);
             let mut rcmd = Command::new("bwrap");
             rcmd.args(&rargs).stdout(Stdio::null()).stderr(Stdio::null());
@@ -741,21 +813,161 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
         None
     };
 
-    let mut decoys_to_launch: Vec<String> = Vec::new();
+    let mut decoys_to_launch: Vec<(String, String)> = Vec::new(); // (win_path, exe_name)
+    let decoy_install_path = |name: &str| -> (String, String) {
+        let lower = name.to_lowercase();
+        let (rel_dir, file_name) = match lower.as_str() {
+            "discord.exe" => ("users/steamuser/AppData/Local/Discord/app-1.0.9168", "Discord.exe".to_string()),
+            "chrome.exe" => ("Program Files/Google/Chrome/Application", "chrome.exe".to_string()),
+            "msedge.exe" => ("Program Files (x86)/Microsoft/Edge/Application", "msedge.exe".to_string()),
+            "onedrive.exe" => ("users/steamuser/AppData/Local/Microsoft/OneDrive", "OneDrive.exe".to_string()),
+            "spotify.exe" => ("users/steamuser/AppData/Roaming/Spotify", "Spotify.exe".to_string()),
+            "steam.exe" => ("Program Files (x86)/Steam", "steam.exe".to_string()),
+            "telegram.exe" => ("users/steamuser/AppData/Roaming/Telegram Desktop", "Telegram.exe".to_string()),
+            _ => {
+                let stem = name.trim_end_matches(".exe").trim_end_matches(".EXE");
+                let safe_stem = stem.replace('\'', "");
+                return (
+                    format!("drive_c/Program Files/{}/{}", safe_stem, name),
+                    format!("C:\\Program Files\\{}\\{}", safe_stem, name),
+                );
+            }
+        };
+        (
+            format!("drive_c/{}/{}", rel_dir, file_name),
+            format!("C:\\{}\\{}", rel_dir.replace('/', "\\"), file_name),
+        )
+    };
+    if cfg.pc_trust {
+        // Populate realistic decoy Chrome & Edge profiles with harmless canary files
+        // strictly inside the isolated sandbox prefix so any stealer reads are caught.
+        let local_app = prefix_dir.join("drive_c/users/steamuser/AppData/Local");
+        let fake_local_state = "{\"os_crypt\":{\"encrypted_key\":\"RFBBUEkBAAAAQ01PTl9DQU5BUllfRkFLRV9LRVk=\"},\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Personal\",\"user_name\":\"user@example.com\"}}}}\n";
+        let fake_cookie_canary = "SQLite format 3\0CMON_CANARY_COOKIE_DO_NOT_TRUST";
+        let fake_login_canary = "SQLite format 3\0CMON_CANARY_LOGIN_DATA";
+        let fake_history_canary = "SQLite format 3\0CMON_CANARY_HISTORY";
+
+        for browser in ["Google/Chrome", "Microsoft/Edge"] {
+            let ud = local_app.join(browser).join("User Data");
+            let def = ud.join("Default");
+            let net = def.join("Network");
+            let _ = fs::create_dir_all(&net);
+            let _ = fs::write(ud.join("Local State"), fake_local_state);
+            let _ = fs::write(def.join("Cookies"), fake_cookie_canary);
+            let _ = fs::write(net.join("Cookies"), fake_cookie_canary);
+            let _ = fs::write(def.join("Login Data"), fake_login_canary);
+            let _ = fs::write(def.join("History"), fake_history_canary);
+        }
+
+        // Spawn selected personal-PC decoy processes at realistic Windows install paths.
+        if let Some(decoy_bin) = find_overlay_file("cmon_decoy.exe") {
+            for name in &cfg.pc_trust_apps {
+                let clean = name.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                if !decoys_to_launch.iter().any(|(_, n)| n.eq_ignore_ascii_case(clean)) {
+                    let (rel_host, win_path) = decoy_install_path(clean);
+                    let dst = prefix_dir.join(rel_host);
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::copy(&decoy_bin, &dst).is_ok() {
+                        decoys_to_launch.push((win_path, clean.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let mut launch_fake_discord = false;
+    let mut fake_discord_win_path = String::new();
+    let discord_log_host = log_dir.join("discord_ipc.log");
+    if cfg.fake_discord {
+        let _ = fs::write(&discord_log_host, "");
+        let d_user = if cfg.fake_discord_user.trim().is_empty() {
+            "cmon_user"
+        } else {
+            cfg.fake_discord_user.trim()
+        };
+        let d_id = if cfg.fake_discord_id.trim().is_empty() {
+            "123456789012345678"
+        } else {
+            cfg.fake_discord_id.trim()
+        };
+        let d_tok = if cfg.fake_discord_token.trim().is_empty() {
+            "CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN123456"
+        } else {
+            cfg.fake_discord_token.trim()
+        };
+        // Also populate Discord's Sentry scope_v3.json and Local Storage LevelDB canary files
+        // inside the isolated prefix so apps reading user ID/username/email/token from disk are caught.
+        let scope_json = format!(
+            "{{\"scope\":{{\"user\":{{\"id\":\"{}\",\"username\":\"{}\",\"email\":\"{}@example.com\",\"phone\":\"+10005550199\"}}}}}}\n",
+            d_id, d_user, d_user
+        );
+        let leveldb_canary = format!(
+            "\"token\":\"{}\"\n\"email\":\"{}@example.com\"\n\"phone\":\"+10005550199\"\n\"mfa_enabled\":true\n\"username\":\"{}\"\n\"id\":\"{}\"\n",
+            d_tok, d_user, d_user, d_id
+        );
+        for channel in ["discord", "discordptb", "discordcanary"] {
+            let base = prefix_dir
+                .join("drive_c/users/steamuser/AppData/Roaming")
+                .join(channel);
+            let sentry_dir = base.join("sentry");
+            if fs::create_dir_all(&sentry_dir).is_ok() {
+                let _ = fs::write(sentry_dir.join("scope_v3.json"), &scope_json);
+            }
+            let _ = fs::create_dir_all(base.join("module_data/crashlogs"));
+            let ldb_dir = base.join("Local Storage/leveldb");
+            if fs::create_dir_all(&ldb_dir).is_ok() {
+                let _ = fs::write(ldb_dir.join("000005.log"), &leveldb_canary);
+                let _ = fs::write(ldb_dir.join("000005.ldb"), &leveldb_canary);
+            }
+        }
+        if let Some(discord_bin) = find_overlay_file("cmon_fake_discord.exe") {
+            let (rel_host, win_path) = decoy_install_path("Discord.exe");
+            let dst = prefix_dir.join(rel_host);
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::copy(&discord_bin, &dst).is_ok() {
+                launch_fake_discord = true;
+                fake_discord_win_path = win_path;
+                args.extend([
+                    "--setenv".into(),
+                    "CMON_DISCORD_USER".into(),
+                    d_user.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_ID".into(),
+                    d_id.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_LOG".into(),
+                    "Z:\\cmon_out\\discord_ipc.log".into(),
+                ]);
+            }
+        }
+    }
     if !cfg.fake_processes.is_empty() {
         if let Some(decoy_bin) = find_overlay_file("cmon_decoy.exe") {
-            let decoy_dir = prefix_dir.join("drive_c/cmon_decoys");
-            let _ = fs::create_dir_all(&decoy_dir);
             for raw in &cfg.fake_processes {
                 let mut name = raw.trim().replace('/', "_").replace('\\', "_");
                 if name.is_empty() {
                     continue;
                 }
+                if launch_fake_discord && name.eq_ignore_ascii_case("Discord.exe") {
+                    continue;
+                }
                 if !name.to_lowercase().ends_with(".exe") {
                     name.push_str(".exe");
                 }
-                let _ = fs::copy(&decoy_bin, decoy_dir.join(&name));
-                decoys_to_launch.push(name);
+                let (rel_host, win_path) = decoy_install_path(&name);
+                let dst = prefix_dir.join(rel_host);
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::copy(&decoy_bin, &dst).is_ok() {
+                    decoys_to_launch.push((win_path, name));
+                }
             }
         }
     }
@@ -777,62 +989,47 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
         None
     };
 
+    let terminal_log = if cfg.capture_terminal_stderr && term_bin.is_some() {
+        Some(TerminalLog::new().map_err(|e| format!("Cannot open terminal log pipe: {e}"))?)
+    } else {
+        None
+    };
     let wrap_with_terminal = |bwrap_args: &[String], term: Option<&str>| -> Command {
-        // Put the PTY into non-canonical no-echo no-icrnl mode so arrow keys (ESC [ B),
-        // single keypresses, and Enter (\r -> VK_RETURN) go straight to conhost.exe.
-        let raw_sh = "stty -echo -icanon -icrnl min 1 time 0 2>/dev/null; exec bwrap \"$@\"";
+        let Some(term) = term else {
+            let mut cmd = Command::new("bwrap");
+            cmd.args(bwrap_args);
+            return cmd;
+        };
+        let mut cmd = Command::new(term);
         match term {
-            Some("konsole") => {
-                let mut c = Command::new("konsole");
-                // Run Konsole on XWayland (xcb) so both PTY input (ReadConsoleInput) and
-                // X11 key-state polling (GetAsyncKeyState) see keypresses on Wayland desktops.
-                c.env("QT_QPA_PLATFORM", "xcb")
-                    .arg("--nofork")
-                    .arg("-e")
-                    .arg("/bin/sh")
-                    .arg("-c")
-                    .arg(raw_sh)
-                    .arg("_")
-                    .args(bwrap_args);
-                c
+            "konsole" => {
+                cmd.env("QT_QPA_PLATFORM", "xcb").args(["--nofork", "-e"]);
             }
-            Some("kitty") => {
-                let mut c = Command::new("kitty");
-                c.arg("/bin/sh")
-                    .arg("-c")
-                    .arg(raw_sh)
-                    .arg("_")
-                    .args(bwrap_args);
-                c
-            }
-            Some("xterm") => {
-                let mut c = Command::new("xterm");
-                c.arg("-e")
-                    .arg("/bin/sh")
-                    .arg("-c")
-                    .arg(raw_sh)
-                    .arg("_")
-                    .args(bwrap_args);
-                c
-            }
-            _ => {
-                let mut c = Command::new("bwrap");
-                c.args(bwrap_args);
-                c
-            }
+            "xterm" => { cmd.arg("-e"); }
+            _ => {}
         }
+        cmd.args(["/bin/sh", "-c"]);
+        append_terminal_args(&mut cmd, terminal_log.as_ref(), bwrap_args);
+        cmd
     };
 
-    let mut cmd = if !decoys_to_launch.is_empty() {
-        // Launch decoys inside the exact same bwrap PID namespace & wineserver session
-        // before exec'ing the target executable so cross-process APIs hit real decoy PIDs.
+    let mut cmd = if !decoys_to_launch.is_empty() || launch_fake_discord {
+        // Launch decoys and Fake Discord inside the exact same bwrap PID namespace & wineserver
+        // session before exec'ing the target executable so cross-process APIs and RPC pipes hit them.
         let mut sh = String::new();
-        for name in &decoys_to_launch {
-            let safe = name.replace('\'', "");
+        if launch_fake_discord {
             sh.push_str(&format!(
-                "/proton/bin/wine 'C:\\cmon_decoys\\{}' '{}' >/dev/null 2>&1 &\n",
-                safe,
-                safe.trim_end_matches(".exe")
+                "/proton/bin/wine '{}' >/dev/null 2>&1 &\n",
+                fake_discord_win_path.replace('\'', "")
+            ));
+        }
+        for (win_path, name) in &decoys_to_launch {
+            let safe_path = win_path.replace('\'', "");
+            let safe_name = name.replace('\'', "");
+            sh.push_str(&format!(
+                "/proton/bin/wine '{}' '{}' >/dev/null 2>&1 &\n",
+                safe_path,
+                safe_name.trim_end_matches(".exe")
             ));
         }
         sh.push_str("sleep 0.8\n");
@@ -884,6 +1081,7 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
 
     let _ = &mut cmd;
     Ok(PreparedRun {
+        terminal_log,
         cmd,
         prefix_dir,
         temp_prefix,

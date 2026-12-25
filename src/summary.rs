@@ -373,7 +373,26 @@ pub fn build_summary<'a>(exe_path: &str, calls: impl IntoIterator<Item = &'a Pai
                 hwid.insert("Volume Serial (GetVolumeInformation)".into());
             }
             "getsystemfirmwaretable" | "enumsystemfirmwaretables" => {
-                hwid.insert("SMBIOS / BIOS Table (GetSystemFirmwareTable)".into());
+                let sig = c.args.first().map(|a| a.v.to_lowercase()).unwrap_or_default();
+                if sig == "0x41435049" {
+                    hwid.insert("ACPI Firmware Table (GetSystemFirmwareTable 'ACPI')".into());
+                } else {
+                    hwid.insert("SMBIOS / BIOS Table (GetSystemFirmwareTable 'RSMB')".into());
+                }
+            }
+            "getdiskfreespaceexw" | "getdiskfreespaceexa" => {
+                hwid.insert("Disk Size / Free Space (GetDiskFreeSpaceEx)".into());
+            }
+            "getusernamew" | "getusernamea" => {
+                hwid.insert("Username (GetUserName)".into());
+            }
+            "getenvironmentvariablea" | "getenvironmentvariablew" => {
+                if let Some(var) = c.args.first().and_then(|a| a.s.as_deref()) {
+                    let vl = var.to_lowercase();
+                    if matches!(vl.as_str(), "processor_identifier" | "computername" | "username" | "userdomain") {
+                        hwid.insert(format!("Env Var: {}", var));
+                    }
+                }
             }
             "getadaptersinfo" | "getadaptersaddresses" => {
                 hwid.insert("MAC / Network Adapters (iphlpapi)".into());
@@ -390,7 +409,7 @@ pub fn build_summary<'a>(exe_path: &str, calls: impl IntoIterator<Item = &'a Pai
             _ => {}
         }
 
-        if fn_l.starts_with("regopenkey") || fn_l.starts_with("regqueryvalue") {
+        if fn_l.starts_with("regopenkey") || fn_l.starts_with("regqueryvalue") || fn_l.starts_with("reggetvalue") {
             if let Some(sub) = c.args.get(1).and_then(|a| a.s.as_deref()) {
                 let sl = sub.to_lowercase();
                 if sl.contains("cryptography")
@@ -403,6 +422,10 @@ pub fn build_summary<'a>(exe_path: &str, calls: impl IntoIterator<Item = &'a Pai
                     || sl.contains("centralprocessor")
                     || sl.contains("baseboard")
                     || sl.contains("disk")
+                    || sl.contains("systeminformation")
+                    || sl.contains("devicemap\\scsi")
+                    || sl.contains("vioscsi")
+                    || sl.contains("vioserial")
                 {
                     hwid.insert(format!("Registry: {}", sub));
                 }
