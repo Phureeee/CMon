@@ -262,6 +262,58 @@ fn seed_default_pfx(proton_dir: &Path, prefix_dir: &Path) {
     }
 }
 
+/// Symlinks GE-Proton's versioned ICU runtime DLLs (`icuuc68.dll`, `icuin68.dll`, `icudt68.dll`)
+/// from `lib/wine/icu/*` into `system32` and `syswow64` so `icu.dll` forwarded exports resolve.
+fn link_icu_dlls(proton_dir: &Path, prefix_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for (src_sub, dst_sub) in [
+            ("lib/wine/icu/x86_64-windows", "drive_c/windows/system32"),
+            ("lib/wine/icu/i386-windows", "drive_c/windows/syswow64"),
+        ] {
+            let src_dir = proton_dir.join(src_sub);
+            let dst_dir = prefix_dir.join(dst_sub);
+            if !src_dir.is_dir() || !dst_dir.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&src_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let name = entry.file_name();
+                        let dst = dst_dir.join(&name);
+                        if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+                            let target = format!("/proton/{}/{}", src_sub, name.to_string_lossy());
+                            let _ = symlink(target, dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Installs our lightweight PowerShell shim strictly inside the isolated prefix so
+/// WMI/CIM HWID commands (`Get-CimInstance Win32_BaseBoard`, `Win32_BIOS`, etc.) return
+/// the configured Sandbox Registry Profile values instead of failing in Wine's stub.
+fn install_powershell_shim(prefix_dir: &Path) {
+    let Some(shim) = find_overlay_file("cmon_powershell.exe") else {
+        return;
+    };
+    for sub in [
+        "drive_c/windows/system32/WindowsPowerShell/v1.0/powershell.exe",
+        "drive_c/windows/syswow64/WindowsPowerShell/v1.0/powershell.exe",
+    ] {
+        let dst = prefix_dir.join(sub);
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::remove_file(&dst);
+        let _ = fs::copy(&shim, &dst);
+    }
+}
+
 /// Populates `drive_c/windows/Fonts` with symlinks to GE-Proton's bundled Windows fonts
 /// (including `msyh.ttf`, `simsun.ttc`, `arial.ttf`, `msgothic.ttc`, `malgun.ttf`, etc.)
 /// plus common Windows font filename aliases pointing to `/proton/share/fonts` or host fonts.
@@ -461,7 +513,9 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
     // Seed from GE-Proton's pre-built default_pfx first so system.reg (MachineGuid,
     // nsiproxy service, drivers) is immediately available inside the sandbox.
     seed_default_pfx(&proton_dir, &prefix_dir);
+    link_icu_dlls(&proton_dir, &prefix_dir);
     install_windows_fonts(&proton_dir, &prefix_dir);
+    install_powershell_shim(&prefix_dir);
 
     fs::create_dir_all(prefix_dir.join("drive_c/cmon_out"))
         .map_err(|e| format!("Failed to create prefix dir: {}", e))?;
@@ -704,9 +758,6 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
     if cfg.insecure_tls {
         args.extend(["--setenv".into(), "CMON_INSECURE_TLS".into(), "1".into()]);
     }
-    if cfg.insecure_tls {
-        args.extend(["--setenv".into(), "CMON_INSECURE_TLS".into(), "1".into()]);
-    }
     if cfg.block_screenshot {
         args.extend(["--setenv".into(), "CMON_BLOCK_SCREENSHOT".into(), "1".into()]);
     }
@@ -795,6 +846,28 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
     let reg_import_cmd = if let Some(ref rp) = cfg.reg_file {
         if rp.is_file() {
             let _ = fs::copy(rp, prefix_dir.join("drive_c/cmon_profile.reg"));
+            if let Ok(txt) = fs::read_to_string(rp) {
+                for line in txt.lines() {
+                    let t = line.trim();
+                    for (key, env_name) in [
+                        ("\"MachineGuid\"=", "CMON_MACHINE_GUID"),
+                        ("\"ComputerName\"=", "CMON_COMPUTER_NAME"),
+                        ("\"BIOSVendor\"=", "CMON_BIOS_VENDOR"),
+                        ("\"SystemManufacturer\"=", "CMON_SYS_MANUFACTURER"),
+                        ("\"SystemProductName\"=", "CMON_SYS_PRODUCT"),
+                        ("\"BaseBoardProduct\"=", "CMON_BOARD_PRODUCT"),
+                        ("\"BaseBoardSerialNumber\"=", "CMON_BASEBOARD_SERIAL"),
+                        ("\"BIOSVersion\"=", "CMON_BIOS_VERSION"),
+                    ] {
+                        if let Some(rest) = t.strip_prefix(key) {
+                            let val = rest.trim().trim_matches('"');
+                            if !val.is_empty() {
+                                args.extend(["--setenv".into(), env_name.into(), val.into()]);
+                            }
+                        }
+                    }
+                }
+            }
             let mut rargs = args.clone();
             rargs.extend([
                 "--unsetenv".into(),

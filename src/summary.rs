@@ -386,6 +386,25 @@ pub fn build_summary<'a>(exe_path: &str, calls: impl IntoIterator<Item = &'a Pai
             "getusernamew" | "getusernamea" => {
                 hwid.insert("Username (GetUserName)".into());
             }
+            "createprocessa" | "createprocessw" | "shellexecutea" | "shellexecutew" => {
+                for a in &c.args {
+                    if let Some(ref s) = a.s {
+                        let sl = s.to_lowercase();
+                        if sl.contains("get-ciminstance")
+                            || sl.contains("get-wmiobject")
+                            || sl.contains("wmic ")
+                            || sl.contains("win32_baseboard")
+                            || sl.contains("win32_bios")
+                            || sl.contains("win32_computersystemproduct")
+                            || sl.contains("win32_diskdrive")
+                            || sl.contains("win32_processor")
+                        {
+                            let short = if s.len() > 96 { &s[..96] } else { s.as_str() };
+                            hwid.insert(format!("WMI / PowerShell HWID ({})", short.trim()));
+                        }
+                    }
+                }
+            }
             "getenvironmentvariablea" | "getenvironmentvariablew" => {
                 if let Some(var) = c.args.first().and_then(|a| a.s.as_deref()) {
                     let vl = var.to_lowercase();

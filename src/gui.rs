@@ -38,6 +38,8 @@ struct RegProfile {
     sys_manufacturer: String,
     sys_product: String,
     board_product: String,
+    #[serde(default)]
+    board_serial: String,
     bios_version: String,
 }
 
@@ -267,6 +269,7 @@ pub struct CMonApp {
     reg_sys_manufacturer: String,
     reg_sys_product: String,
     reg_board_product: String,
+    reg_board_serial: String,
     reg_bios_version: String,
     reg_profiles: Vec<RegProfile>,
     reg_profile_name_input: String,
@@ -439,6 +442,7 @@ impl CMonApp {
             reg_sys_manufacturer: "ASUS".into(),
             reg_sys_product: "System Product Name".into(),
             reg_board_product: "PRIME B660M-A".into(),
+            reg_board_serial: "220198475601234".into(),
             reg_bios_version: "2403".into(),
             reg_profiles: Vec::new(),
             reg_profile_name_input: String::new(),
@@ -723,6 +727,7 @@ impl CMonApp {
             sys_manufacturer: self.reg_sys_manufacturer.clone(),
             sys_product: self.reg_sys_product.clone(),
             board_product: self.reg_board_product.clone(),
+            board_serial: self.reg_board_serial.clone(),
             bios_version: self.reg_bios_version.clone(),
         }
     }
@@ -735,6 +740,9 @@ impl CMonApp {
         self.reg_sys_manufacturer = p.sys_manufacturer.clone();
         self.reg_sys_product = p.sys_product.clone();
         self.reg_board_product = p.board_product.clone();
+        if !p.board_serial.is_empty() {
+            self.reg_board_serial = p.board_serial.clone();
+        }
         self.reg_bios_version = p.bios_version.clone();
     }
 
@@ -1116,6 +1124,7 @@ impl CMonApp {
         self.reg_sys_manufacturer = makers[(b as usize) % makers.len()].into();
         self.reg_sys_product = format!("Model-{:04X}", (a >> 8) & 0xffff);
         self.reg_board_product = boards[((a ^ b) as usize) % boards.len()].into();
+        self.reg_board_serial = format!("{:015}", (a ^ b.rotate_left(13)) % 900_000_000_000_000 + 100_000_000_000_000);
         self.reg_bios_version = format!("{}.{}", (a % 9) + 1, (b % 90) + 10);
     }
 
@@ -1138,6 +1147,7 @@ impl CMonApp {
 \"SystemManufacturer\"=\"{}\"\r\n\
 \"SystemProductName\"=\"{}\"\r\n\
 \"BaseBoardProduct\"=\"{}\"\r\n\
+\"BaseBoardSerialNumber\"=\"{}\"\r\n\
 \"BIOSVersion\"=\"{}\"\r\n\r\n\
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SystemInformation]\r\n\
 \"SystemManufacturer\"=\"{}\"\r\n\
@@ -1158,6 +1168,7 @@ impl CMonApp {
             esc(if self.fake_vm { "innotek GmbH" } else { &self.reg_sys_manufacturer }),
             esc(if self.fake_vm { "VirtualBox" } else { &self.reg_sys_product }),
             esc(if self.fake_vm { "VirtualBox" } else { &self.reg_board_product }),
+            esc(if self.fake_vm { "0" } else { &self.reg_board_serial }),
             esc(if self.fake_vm { "VBOX   - 1" } else { &self.reg_bios_version }),
             esc(if self.fake_vm { "innotek GmbH" } else { &self.reg_sys_manufacturer }),
             esc(if self.fake_vm { "VirtualBox" } else { &self.reg_sys_product }),
@@ -3520,7 +3531,7 @@ impl CMonApp {
             if ui
                 .checkbox(
                     &mut self.dump_mem_dll,
-                    "Dump DLL from VirtualAlloc / VirtualProtect memory",
+                    "Dump PE (DLL / EXE) from VirtualAlloc / VirtualProtect memory",
                 )
                 .on_hover_text("Automatically dump large executable private allocations and unbacked LoadLibrary callers into Dropped Files ([MEMDUMP])")
                 .changed()
@@ -3530,7 +3541,7 @@ impl CMonApp {
             if ui
                 .checkbox(
                     &mut self.clean_mem_dll,
-                    "Clean DLL from dumped memory (fix sections, ImageBase & IAT)",
+                    "Clean dumped PE (DLL / EXE) (fix sections, ImageBase & IAT)",
                 )
                 .on_hover_text("Realign section raw offsets to VirtualAddress, update ImageBase to allocation base, and reset IAT FirstThunk <- OriginalFirstThunk")
                 .changed()
@@ -4343,6 +4354,10 @@ impl CMonApp {
                     ui.add(TextEdit::singleline(&mut self.reg_board_product).desired_width(340.0));
                 });
                 ui.horizontal(|ui| {
+                    ui.add_sized([165.0, 20.0], egui::Label::new("BaseBoardSerialNumber:"));
+                    ui.add(TextEdit::singleline(&mut self.reg_board_serial).desired_width(340.0));
+                });
+                ui.horizontal(|ui| {
                     ui.add_sized([165.0, 20.0], egui::Label::new("BIOSVersion:"));
                     ui.add(TextEdit::singleline(&mut self.reg_bios_version).desired_width(340.0));
                 });
@@ -4576,13 +4591,13 @@ impl CMonApp {
                 .show(ui, |ui| {
                     ui.set_max_width(540.0);
                     ui.horizontal(|ui| {
-                        // Left square icon card with bottom badge strip (IDA Pro style)
+                        // Left square icon card (red background, no bottom strip)
                         let card_size = egui::vec2(170.0, 178.0);
                         let (rect, _) = ui.allocate_exact_size(card_size, egui::Sense::hover());
                         let painter = ui.painter();
-                        painter.rect_filled(rect, 6.0, Color32::from_rgb(138, 224, 240));
+                        painter.rect_filled(rect, 6.0, Color32::from_rgb(132, 48, 52));
                         let img_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.center().x, rect.center().y - 12.0),
+                            rect.center(),
                             egui::vec2(128.0, 128.0),
                         );
                         painter.image(
@@ -4590,39 +4605,6 @@ impl CMonApp {
                             img_rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             Color32::WHITE,
-                        );
-                        let strip = egui::Rect::from_min_max(
-                            egui::pos2(rect.left(), rect.bottom() - 32.0),
-                            rect.max,
-                        );
-                        painter.rect_filled(
-                            strip,
-                            egui::CornerRadius {
-                                nw: 0,
-                                ne: 0,
-                                sw: 6,
-                                se: 6,
-                            },
-                            Color32::from_rgba_unmultiplied(235, 245, 248, 210),
-                        );
-                        let badge = egui::Rect::from_min_size(
-                            egui::pos2(strip.left() + 8.0, strip.center().y - 10.0),
-                            egui::vec2(20.0, 20.0),
-                        );
-                        painter.rect_filled(badge, 4.0, Color32::from_rgb(28, 30, 34));
-                        painter.text(
-                            badge.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "▶",
-                            egui::FontId::proportional(10.0),
-                            Color32::WHITE,
-                        );
-                        painter.text(
-                            egui::pos2(badge.right() + 7.0, strip.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            "CMon Pro",
-                            egui::FontId::proportional(14.0),
-                            Color32::from_rgb(30, 32, 36),
                         );
 
                         ui.add_space(22.0);
@@ -4689,8 +4671,8 @@ impl CMonApp {
                                 let details_btn = egui::Button::new(
                                     RichText::new("  Details  ").size(13.0).strong(),
                                 )
-                                .fill(Color32::from_rgb(50, 54, 62))
-                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(58, 138, 204)))
+                                .fill(Color32::from_rgb(54, 46, 48))
+                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(148, 66, 70)))
                                 .min_size(egui::vec2(96.0, 28.0));
                                 if ui.add(details_btn).clicked() {
                                     self.center_tab = CenterTab::Summary;
