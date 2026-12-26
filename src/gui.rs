@@ -202,6 +202,8 @@ pub struct CMonApp {
     fake_debugger: bool,
     insecure_tls: bool,
     block_screenshot: bool,
+    screenshot_custom_enabled: bool,
+    screenshot_image_path: String,
     trace_children: bool,
     running: bool,
     run_exit_code: Option<i32>,
@@ -287,6 +289,12 @@ pub struct CMonApp {
     use_default_proxy: bool,
     random_hwid_on_startup: bool,
     enable_mitm_on_startup: bool,
+    mcp_enabled: bool,
+    mcp_port: String,
+    mcp_handle: Option<crate::mcp::McpServerHandle>,
+    mcp_status: String,
+    pending_load_exe: Option<PathBuf>,
+    show_load_popup: bool,
     hide_wine_exports: bool,
     fake_vm: bool,
     fake_wine: bool,
@@ -385,8 +393,10 @@ impl CMonApp {
             proxy_testing: false,
             proxy_rx: None,
             fake_debugger: false,
-            insecure_tls: false,
+            insecure_tls: true,
             block_screenshot: true,
+            screenshot_custom_enabled: false,
+            screenshot_image_path: String::new(),
             trace_children: false,
             running: false,
             run_exit_code: None,
@@ -467,6 +477,12 @@ impl CMonApp {
             use_default_proxy: false,
             random_hwid_on_startup: false,
             enable_mitm_on_startup: false,
+            mcp_enabled: true,
+            mcp_port: "47321".into(),
+            mcp_handle: None,
+            mcp_status: "Stopped".into(),
+            pending_load_exe: None,
+            show_load_popup: false,
             hide_wine_exports: true,
             fake_vm: false,
             fake_wine: false,
@@ -497,8 +513,8 @@ impl CMonApp {
             mitm_child: None,
             mitm_status: "Stopped".into(),
             mitm_upstream_note: String::new(),
-            mock_cert_enabled: false,
-            mock_cert_sync: false,
+            mock_cert_enabled: true,
+            mock_cert_sync: true,
             mock_cert_path: String::new(),
             mock_cert_maps: Vec::new(),
             mock_cert_new_host: String::new(),
@@ -548,6 +564,9 @@ impl CMonApp {
             app.mitm_enabled = true;
             app.start_mitmweb();
         }
+        if app.mcp_enabled {
+            app.start_mcp_server();
+        }
 
         if let Some(p) = initial_trace {
             if p.is_file() {
@@ -578,6 +597,26 @@ impl CMonApp {
             }
             if let Some(b) = v.get("enable_mitm_on_startup").and_then(|x| x.as_bool()) {
                 self.enable_mitm_on_startup = b;
+            }
+            if let Some(b) = v.get("mcp_enabled").and_then(|x| x.as_bool()) {
+                self.mcp_enabled = b;
+            }
+            if let Some(s) = v.get("mcp_port").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.mcp_port = s.trim().to_string();
+                }
+            }
+            if let Some(b) = v.get("show_load_popup").and_then(|x| x.as_bool()) {
+                self.show_load_popup = b;
+            }
+            if let Some(b) = v.get("insecure_tls").and_then(|x| x.as_bool()) {
+                self.insecure_tls = b;
+            }
+            if let Some(b) = v.get("mock_cert_enabled").and_then(|x| x.as_bool()) {
+                self.mock_cert_enabled = b;
+            }
+            if let Some(b) = v.get("mock_cert_sync").and_then(|x| x.as_bool()) {
+                self.mock_cert_sync = b;
             }
             if let Some(b) = v.get("hide_wine_exports").and_then(|x| x.as_bool()) {
                 self.hide_wine_exports = b;
@@ -650,11 +689,42 @@ impl CMonApp {
             if let Some(b) = v.get("block_screenshot").and_then(|x| x.as_bool()) {
                 self.block_screenshot = b;
             }
+            if let Some(b) = v.get("screenshot_custom_enabled").and_then(|x| x.as_bool()) {
+                self.screenshot_custom_enabled = b;
+            }
+            if let Some(s) = v.get("screenshot_image_path").and_then(|x| x.as_str()) {
+                self.screenshot_image_path = s.to_string();
+            }
             if let Some(s) = v.get("default_reg_profile").and_then(|x| x.as_str()) {
                 let t = s.trim();
                 self.default_reg_profile = if t.is_empty() { None } else { Some(t.to_string()) };
             }
         }
+    }
+
+    fn start_mcp_server(&mut self) {
+        self.stop_mcp_server();
+        let port = self.mcp_port.trim().parse::<u16>().unwrap_or(47321);
+        match crate::mcp::start_http_server(port) {
+            Ok(handle) => {
+                let url = format!("http://127.0.0.1:{}/mcp", handle.port);
+                self.mcp_status = format!("Running: {}", url);
+                self.log_console(format!("[mcp] Started HTTP server on {}", url));
+                self.mcp_handle = Some(handle);
+            }
+            Err(e) => {
+                self.mcp_status = format!("Error: {}", e);
+                self.log_console(format!("[mcp] {}", e));
+            }
+        }
+    }
+
+    fn stop_mcp_server(&mut self) {
+        if let Some(handle) = self.mcp_handle.take() {
+            handle.stop();
+            self.log_console("[mcp] Stopped HTTP server");
+        }
+        self.mcp_status = "Disabled".into();
     }
 
     fn save_startup_settings(&self) {
@@ -666,6 +736,12 @@ impl CMonApp {
                 "use_default_proxy": self.use_default_proxy,
                 "random_hwid_on_startup": self.random_hwid_on_startup,
                 "enable_mitm_on_startup": self.enable_mitm_on_startup,
+                "mcp_enabled": self.mcp_enabled,
+                "mcp_port": self.mcp_port,
+                "show_load_popup": self.show_load_popup,
+                "insecure_tls": self.insecure_tls,
+                "mock_cert_enabled": self.mock_cert_enabled,
+                "mock_cert_sync": self.mock_cert_sync,
                 "hide_wine_exports": self.hide_wine_exports,
                 "fake_vm": self.fake_vm,
                 "fake_wine": self.fake_wine,
@@ -680,6 +756,8 @@ impl CMonApp {
                 "enabled_decoys": self.decoy_presets.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect::<Vec<_>>(),
                 "trace_children": self.trace_children,
                 "block_screenshot": self.block_screenshot,
+                "screenshot_custom_enabled": self.screenshot_custom_enabled,
+                "screenshot_image_path": self.screenshot_image_path,
                 "default_reg_profile": self.default_reg_profile,
             });
             let _ = std::fs::write(p, serde_json::to_string_pretty(&obj).unwrap_or_default());
@@ -820,7 +898,13 @@ impl CMonApp {
             .add_filter("All Files", &["*"])
             .pick_file()
         {
-            self.run_target_exe(path);
+            if !self.running {
+                if self.show_load_popup {
+                    self.pending_load_exe = Some(path);
+                } else {
+                    self.run_target_exe(path);
+                }
+            }
         }
     }
 
@@ -957,16 +1041,9 @@ impl CMonApp {
         }
     }
 
-    fn run_target_exe(&mut self, path: PathBuf) {
-        if self.running {
-            return;
-        }
-        self.exe_path = path.display().to_string();
-        let session_dir = crate::runner::cmon_cache_dir().join(format!("live-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&session_dir);
-        let log_file = session_dir.join("trace.jsonl");
-        self.trace_path = log_file.display().to_string();
+    fn clear_session_state(&mut self) {
         self.reset_views();
+        self.console_lines.clear();
         self.calls.clear();
         self.flows.clear();
         self.open_calls.clear();
@@ -986,6 +1063,30 @@ impl CMonApp {
         self.selected_call_id = None;
         self.cached_indices.clear();
         self.cached_calls_len = usize::MAX;
+        self.cached_summary = crate::summary::TargetSummary::default();
+        self.dirty_summary = true;
+        self.dropped_files.clear();
+        self.dropped_preview.clear();
+        self.dropped_preview_title.clear();
+        self.active_prefix_dir = None;
+        self.captured_certs.clear();
+        self.synced_cert_hosts.clear();
+        self.discord_call_count = 0;
+        self.discord_last_msg.clear();
+        self.pc_trust_hits = 0;
+        self.pc_trust_last_msg.clear();
+    }
+
+    fn run_target_exe(&mut self, path: PathBuf) {
+        if self.running {
+            return;
+        }
+        self.exe_path = path.display().to_string();
+        let session_dir = crate::runner::cmon_cache_dir().join(format!("live-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&session_dir);
+        let log_file = session_dir.join("trace.jsonl");
+        self.trace_path = log_file.display().to_string();
+        self.clear_session_state();
         self.start_run();
     }
 
@@ -993,9 +1094,138 @@ impl CMonApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
-                self.run_target_exe(path);
+                if !self.running {
+                    if self.show_load_popup {
+                        self.pending_load_exe = Some(path);
+                    } else {
+                        self.run_target_exe(path);
+                    }
+                }
                 break;
             }
+        }
+    }
+
+    fn render_load_popup(&mut self, ctx: &egui::Context) {
+        let Some(pending_path) = self.pending_load_exe.clone() else {
+            return;
+        };
+        let fname = pending_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| pending_path.display().to_string());
+
+        let mut do_run = false;
+        let mut do_cancel = false;
+
+        // Dim backdrop behind modal
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("load_popup_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(10, 11, 14, 175),
+                );
+                let _ = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            });
+
+        egui::Window::new(format!("Load Executable — {}", fname))
+            .id(egui::Id::new("load_executable_modal"))
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(560.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(pending_path.display().to_string())
+                        .monospace()
+                        .small()
+                        .color(COL_DIM),
+                );
+                ui.separator();
+
+                // Quick DLL preset + filter
+                ui.horizontal(|ui| {
+                    ui.label("Preset:");
+                    let prev = self.preset_idx;
+                    egui::ComboBox::from_id_salt("popup_dll_preset")
+                        .selected_text(PRESETS[self.preset_idx].0)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for (i, (label, _)) in PRESETS.iter().enumerate() {
+                                ui.selectable_value(&mut self.preset_idx, i, *label);
+                            }
+                        });
+                    if self.preset_idx != prev {
+                        self.dll_filter = PRESETS[self.preset_idx].1.to_string();
+                    }
+                    ui.label("DLLs:");
+                    ui.add(TextEdit::singleline(&mut self.dll_filter).desired_width(240.0));
+                });
+
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new("Network & Sandbox").strong().color(COL_CALLER));
+                    cols[0].checkbox(&mut self.allow_net, "Allow Network");
+                    cols[0].checkbox(&mut self.mitm_enabled, "Use mitmweb Proxy");
+                    cols[0].checkbox(&mut self.insecure_tls, "Insecure TLS")
+                        .on_hover_text("Accept untrusted/incomplete server certificate chains (WinHTTP 12045)");
+                    cols[0].checkbox(&mut self.mock_cert_enabled, "Mock Cert");
+                    cols[0].checkbox(&mut self.hide_wine_exports, "Hide ntdll Wine exports");
+                    cols[0].checkbox(&mut self.apply_reg_profile, "Apply Sandbox Registry Profile");
+                    cols[0].checkbox(&mut self.trace_children, "Trace Children (all processes)");
+
+                    cols[1].label(RichText::new("Dump, Privacy & Decoys").strong().color(COL_CALLER));
+                    cols[1].checkbox(&mut self.block_screenshot, "Replace Screenshot / Capture");
+                    cols[1].checkbox(&mut self.dump_mem_dll, "Dump PE (DLL / EXE) from memory");
+                    cols[1].checkbox(&mut self.clean_mem_dll, "Clean dumped PE (fix IAT / base)");
+                    cols[1].checkbox(&mut self.fake_discord, "Fake Discord");
+                    cols[1].checkbox(&mut self.pc_trust, "Create PC Trust");
+                    cols[1].checkbox(&mut self.fake_debugger, "Fake Debugger");
+                    cols[1].checkbox(&mut self.fake_vm, "Fake VM");
+                    cols[1].checkbox(&mut self.fake_wine, "Fake Wine");
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let run_btn = egui::Button::new(
+                        RichText::new("  ▶ Load & Run  ").strong().color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(38, 128, 72))
+                    .min_size(egui::vec2(128.0, 28.0));
+                    if ui.add(run_btn).clicked() {
+                        do_run = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("  Cancel  ").min_size(egui::vec2(88.0, 28.0)))
+                        .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.mitm_enabled && !self.proxy_url.trim().is_empty() {
+                            ui.label(
+                                RichText::new(format!("Proxy: {}", self.proxy_url.trim()))
+                                    .monospace()
+                                    .small()
+                                    .color(COL_RET),
+                            );
+                        }
+                    });
+                });
+            });
+
+        if do_run {
+            self.pending_load_exe = None;
+            self.save_startup_settings();
+            self.run_target_exe(pending_path);
+        } else if do_cancel {
+            self.pending_load_exe = None;
         }
     }
 
@@ -1236,6 +1466,18 @@ impl CMonApp {
             }
         };
 
+        // Clear stale state & sidecar files from any previous run in the same session folder.
+        self.clear_session_state();
+        let _ = std::fs::remove_file(format!("{}.certs.jsonl", log_path.display()));
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::remove_file(parent.join("discord_ipc.log"));
+            let snap_dir = parent.join("snapshots");
+            if snap_dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&snap_dir);
+            }
+            let _ = std::fs::create_dir_all(&snap_dir);
+        }
+
         let filter = self.dll_filter.trim().to_string();
         let allow_net = self.allow_net;
         let proxy_url = if self.mitm_enabled {
@@ -1300,6 +1542,14 @@ impl CMonApp {
             fake_debugger,
             insecure_tls,
             block_screenshot,
+            screenshot_image: if self.screenshot_custom_enabled
+                && !self.screenshot_image_path.trim().is_empty()
+            {
+                let p = PathBuf::from(self.screenshot_image_path.trim());
+                if p.is_file() { Some(p) } else { None }
+            } else {
+                None
+            },
             fake_processes,
             fake_discord: self.fake_discord,
             fake_discord_user: self.fake_discord_user.clone(),
@@ -1677,19 +1927,48 @@ impl CMonApp {
                                     let complete = &chunk[..=last_nl];
                                     self.cert_log_offset += complete.len() as u64;
                                     for line in complete.lines() {
-                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                                            let host = val.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                                            let proto = val.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-                                            let subj = val.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                                            self.log_console(format!("[cert] {} ({}) {}", host, proto, subj));
-                                            if self.mock_cert_sync && !host.is_empty() {
-                                                let h_low = host.to_lowercase();
-                                                if h_low != "localhost"
-                                                    && h_low != "127.0.0.1"
-                                                    && self.synced_cert_hosts.insert(h_low.clone())
-                                                {
+                                        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(line) {
+                                            let raw_host = val.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                            let proto = val.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                            let subj = val.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                            let is_loopback = |h: &str| -> bool {
+                                                let bare = h
+                                                    .split(':')
+                                                    .next()
+                                                    .unwrap_or(h)
+                                                    .trim()
+                                                    .trim_matches(['[', ']'])
+                                                    .to_lowercase();
+                                                bare.is_empty()
+                                                    || bare == "localhost"
+                                                    || bare == "127.0.0.1"
+                                                    || bare == "::1"
+                                                    || bare == "0.0.0.0"
+                                            };
+                                            let resolved_host = if is_loopback(&raw_host) {
+                                                subj.split([',', ';', '/'])
+                                                    .find_map(|part| {
+                                                        let p = part.trim();
+                                                        p.strip_prefix("CN=").or_else(|| p.strip_prefix("cn="))
+                                                    })
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty() && !s.starts_with("*.") && !is_loopback(s))
+                                                    .unwrap_or_default()
+                                            } else {
+                                                raw_host.clone()
+                                            };
+                                            if resolved_host.is_empty() {
+                                                continue;
+                                            }
+                                            if resolved_host != raw_host {
+                                                val["host"] = serde_json::Value::String(resolved_host.clone());
+                                            }
+                                            self.log_console(format!("[cert] {} ({}) {}", resolved_host, proto, subj));
+                                            if self.mock_cert_sync {
+                                                let h_low = resolved_host.to_lowercase();
+                                                if self.synced_cert_hosts.insert(h_low) {
                                                     let tx = self.sync_cert_tx.clone();
-                                                    let h_fetch = host.to_string();
+                                                    let h_fetch = resolved_host.clone();
                                                     thread::spawn(move || {
                                                         let res = crate::runner::fetch_real_cert(&h_fetch);
                                                         let _ = tx.send((h_fetch, res));
@@ -3495,6 +3774,51 @@ impl CMonApp {
             }
             if ui
                 .checkbox(
+                    &mut self.show_load_popup,
+                    "Show Load Executable popup when opening / dropping .exe",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                let mut mcp_toggled = false;
+                if ui
+                    .checkbox(&mut self.mcp_enabled, "Enable MCP Server (HTTP)")
+                    .on_hover_text("Exposes CMon's MCP JSON-RPC 2.0 API at http://127.0.0.1:<port>/mcp while the GUI is running")
+                    .changed()
+                {
+                    changed = true;
+                    mcp_toggled = true;
+                }
+                ui.label("Port:");
+                if ui
+                    .add(TextEdit::singleline(&mut self.mcp_port).desired_width(60.0))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if mcp_toggled {
+                    if self.mcp_enabled {
+                        self.start_mcp_server();
+                    } else {
+                        self.stop_mcp_server();
+                    }
+                }
+                if self.mcp_enabled {
+                    let url = format!("http://127.0.0.1:{}/mcp", self.mcp_port.trim());
+                    if ui.small_button("Restart").clicked() {
+                        self.start_mcp_server();
+                    }
+                    if ui.small_button("Copy URL").clicked() {
+                        ui.ctx().copy_text(url);
+                    }
+                }
+                let st_col = if self.mcp_handle.is_some() { COL_RET } else { COL_DIM };
+                ui.label(RichText::new(&self.mcp_status).small().monospace().color(st_col));
+            });
+            if ui
+                .checkbox(
                     &mut self.hide_wine_exports,
                     "Hide ntdll.dll Wine exports (only target .exe)",
                 )
@@ -3505,11 +3829,48 @@ impl CMonApp {
             if ui
                 .checkbox(
                     &mut self.block_screenshot,
-                    "Block Screenshot (return black image on screen capture)",
+                    "Replace Screenshot / Capture (BitBlt, StretchBlt, PrintWindow, Clipboard, Magnifier)",
                 )
                 .changed()
             {
                 changed = true;
+            }
+            if self.block_screenshot {
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    if ui
+                        .radio_value(&mut self.screenshot_custom_enabled, false, "Black")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .radio_value(&mut self.screenshot_custom_enabled, true, "Custom Image:")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.screenshot_image_path)
+                                .hint_text("/path/to/image.png")
+                                .desired_width(220.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui.small_button("Browse...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                            .pick_file()
+                        {
+                            self.screenshot_image_path = p.display().to_string();
+                            self.screenshot_custom_enabled = true;
+                            changed = true;
+                        }
+                    }
+                });
             }
             if changed {
                 self.save_startup_settings();
@@ -4779,6 +5140,7 @@ impl eframe::App for CMonApp {
             });
 
         self.render_drop_overlay(ctx);
+        self.render_load_popup(ctx);
     }
 }
 

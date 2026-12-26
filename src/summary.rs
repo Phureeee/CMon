@@ -1,9 +1,10 @@
 use crate::trace::PairedCall;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize)]
 pub struct ApiResults {
     pub succeeded: usize,
     pub failed: usize,
@@ -24,7 +25,7 @@ impl ApiResults {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize)]
 pub struct TargetSummary {
     pub has_direct_syscall: bool,
     pub syscall_count: usize,

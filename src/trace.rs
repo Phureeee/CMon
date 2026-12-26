@@ -190,7 +190,7 @@ pub fn load_paired_calls(path: &Path) -> Result<(Vec<PairedCall>, usize), String
     Ok((calls, skipped))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FlowUse {
     pub call_id: u64,
     pub arg_idx: usize,
@@ -200,7 +200,7 @@ pub struct FlowUse {
     pub gle: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ValueFlow {
     pub value: String,
     pub producer_id: u64,

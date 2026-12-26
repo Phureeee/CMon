@@ -23,6 +23,7 @@ pub struct RunConfig {
     pub fake_debugger: bool,
     pub insecure_tls: bool,
     pub block_screenshot: bool,
+    pub screenshot_image: Option<PathBuf>,
     pub fake_processes: Vec<String>,
     pub fake_discord: bool,
     pub fake_discord_user: String,
@@ -61,6 +62,7 @@ impl Default for RunConfig {
             fake_debugger: false,
             insecure_tls: false,
             block_screenshot: false,
+            screenshot_image: None,
             fake_processes: Vec::new(),
             fake_discord: false,
             fake_discord_user: "cmon_user".into(),
@@ -484,6 +486,7 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
     let overlay_ntdll = find_overlay_file("ntdll.dll")
         .ok_or_else(|| "Missing overlay/ntdll.dll".to_string())?;
     let overlay_winhttp = find_overlay_file("winhttp.dll");
+    let overlay_wininet = find_overlay_file("wininet.dll");
     let overlay_crypt32 = find_overlay_file("crypt32.dll");
     let overlay_conhost = find_overlay_file("conhost.exe");
 
@@ -590,6 +593,9 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
         "--bind".into(), exe_dir.display().to_string(), "/target".into(),
         "--bind".into(), log_dir.display().to_string(), "/cmon_out".into(),
         "--setenv".into(), "HOME".into(), "/sandbox/home".into(),
+        "--setenv".into(), "USER".into(), "steamuser".into(),
+        "--setenv".into(), "LOGNAME".into(), "steamuser".into(),
+        "--setenv".into(), "USERNAME".into(), "steamuser".into(),
         "--setenv".into(), "WINEPREFIX".into(), "/sandbox".into(),
         "--setenv".into(), "WINEDLLOVERRIDES".into(), dll_overrides,
         "--setenv".into(), "WINEDEBUG".into(), "-all,err+module,err+loaddll,warn+cmontls".into(),
@@ -606,6 +612,17 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
         "--unsetenv".into(), "WAYLAND_DISPLAY".into(),
         "--unsetenv".into(), "XAUTHORITY".into(),
         "--unsetenv".into(), "EGL_PLATFORM".into(),
+        "--unsetenv".into(), "HOSTNAME".into(),
+        "--unsetenv".into(), "HOST".into(),
+        "--unsetenv".into(), "PWD".into(),
+        "--unsetenv".into(), "OLDPWD".into(),
+        "--unsetenv".into(), "SSH_AUTH_SOCK".into(),
+        "--unsetenv".into(), "DBUS_SESSION_BUS_ADDRESS".into(),
+        "--unsetenv".into(), "XDG_CONFIG_HOME".into(),
+        "--unsetenv".into(), "XDG_DATA_HOME".into(),
+        "--unsetenv".into(), "XDG_CACHE_HOME".into(),
+        "--unsetenv".into(), "XDG_RUNTIME_DIR".into(),
+        "--unsetenv".into(), "XDG_STATE_HOME".into(),
         "--unshare-pid".into(),
         "--unshare-ipc".into(),
         "--unshare-uts".into(),
@@ -618,6 +635,13 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
             "--ro-bind".into(),
             wh.display().to_string(),
             "/proton/lib/wine/x86_64-windows/winhttp.dll".into(),
+        ]);
+    }
+    if let Some(ref wi) = overlay_wininet {
+        args.extend([
+            "--ro-bind".into(),
+            wi.display().to_string(),
+            "/proton/lib/wine/x86_64-windows/wininet.dll".into(),
         ]);
     }
     if let Some(ref c32) = overlay_crypt32 {
@@ -634,8 +658,103 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
             "/proton/lib/wine/x86_64-windows/conhost.exe".into(),
         ]);
     }
-    if Path::new("/etc/machine-id").is_file() {
-        args.extend(["--ro-bind".into(), "/etc/machine-id".into(), "/etc/machine-id".into()]);
+    // Replace host /etc/machine-id with a synthetic per-prefix ID so Linux machine-id never leaks.
+    let fake_mid_path = prefix_dir.join("etc_machine_id");
+    let mut fake_mid_str = "00000000000040008000000000000001\n".to_string();
+    let mut dmi_sys_vendor = "ASUS".to_string();
+    let mut dmi_product_name = "System Product Name".to_string();
+    let mut dmi_product_uuid = "00000000-0000-4000-8000-000000000001".to_string();
+    let mut dmi_board_name = "PRIME B660M-A".to_string();
+    let mut dmi_board_serial = "220198475601234".to_string();
+    let mut dmi_bios_vendor = "American Megatrends Inc.".to_string();
+    let mut dmi_bios_version = "2403".to_string();
+    if let Some(ref rp) = cfg.reg_file {
+        if let Ok(txt) = fs::read_to_string(rp) {
+            for line in txt.lines() {
+                let t = line.trim();
+                let val_of = |key: &str| -> Option<String> {
+                    t.strip_prefix(key)
+                        .map(|r| r.trim().trim_matches('"').to_string())
+                        .filter(|v| !v.is_empty())
+                };
+                if let Some(v) = val_of("\"MachineGuid\"=") {
+                    let hex: String = v.chars().filter(|c| c.is_ascii_hexdigit()).take(32).collect();
+                    if hex.len() == 32 {
+                        fake_mid_str = format!("{}\n", hex.to_lowercase());
+                    }
+                    dmi_product_uuid = v;
+                } else if let Some(v) = val_of("\"SystemManufacturer\"=") {
+                    dmi_sys_vendor = v;
+                } else if let Some(v) = val_of("\"SystemProductName\"=") {
+                    dmi_product_name = v;
+                } else if let Some(v) = val_of("\"BaseBoardProduct\"=") {
+                    dmi_board_name = v;
+                } else if let Some(v) = val_of("\"BaseBoardSerialNumber\"=") {
+                    dmi_board_serial = v;
+                } else if let Some(v) = val_of("\"BIOSVendor\"=") {
+                    dmi_bios_vendor = v;
+                } else if let Some(v) = val_of("\"BIOSVersion\"=") {
+                    dmi_bios_version = v;
+                }
+            }
+        }
+    }
+    if fs::write(&fake_mid_path, &fake_mid_str).is_ok() {
+        args.extend(["--ro-bind".into(), fake_mid_path.display().to_string(), "/etc/machine-id".into()]);
+    }
+    // Derive consistent synthetic Volume Serial & MAC address from MachineGuid/UUID
+    // so GetVolumeInformation*, GetAdaptersInfo, and GetAdaptersAddresses match the profile.
+    {
+        let hex: String = dmi_product_uuid
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        if hex.len() >= 16 {
+            let vol = &hex[0..8];
+            if let Ok(b0) = u8::from_str_radix(&hex[8..10], 16) {
+                let mac = format!(
+                    "{:02x}:{}:{}:{}:{}:{}",
+                    (b0 & 0xfe) | 0x02,
+                    &hex[10..12],
+                    &hex[12..14],
+                    &hex[14..16],
+                    if hex.len() >= 18 { &hex[16..18] } else { "4e" },
+                    if hex.len() >= 20 { &hex[18..20] } else { "5f" }
+                );
+                args.extend([
+                    "--setenv".into(),
+                    "CMON_VOLUME_SERIAL".into(),
+                    vol.to_string(),
+                    "--setenv".into(),
+                    "CMON_MAC_ADDR".into(),
+                    mac,
+                ]);
+            }
+        }
+    }
+    // Mask real host DMI/SMBIOS table (/sys/class/dmi/id -> /sys/devices/virtual/dmi/id)
+    // with synthetic values matching the Sandbox Registry Profile.
+    if Path::new("/sys/devices/virtual/dmi/id").is_dir() {
+        let fake_dmi = prefix_dir.join("fake_dmi");
+        if fs::create_dir_all(&fake_dmi).is_ok() {
+            for (fname, content) in [
+                ("sys_vendor", dmi_sys_vendor.as_str()),
+                ("product_name", dmi_product_name.as_str()),
+                ("product_uuid", dmi_product_uuid.as_str()),
+                ("board_vendor", dmi_sys_vendor.as_str()),
+                ("board_name", dmi_board_name.as_str()),
+                ("board_serial", dmi_board_serial.as_str()),
+                ("bios_vendor", dmi_bios_vendor.as_str()),
+                ("bios_version", dmi_bios_version.as_str()),
+            ] {
+                let _ = fs::write(fake_dmi.join(fname), format!("{}\n", content));
+            }
+            args.extend([
+                "--ro-bind".into(),
+                fake_dmi.display().to_string(),
+                "/sys/devices/virtual/dmi/id".into(),
+            ]);
+        }
     }
     if Path::new("/dev/dri").is_dir() {
         args.extend(["--dev-bind".into(), "/dev/dri".into(), "/dev/dri".into()]);
@@ -760,6 +879,30 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
     }
     if cfg.block_screenshot {
         args.extend(["--setenv".into(), "CMON_BLOCK_SCREENSHOT".into(), "1".into()]);
+        if let Some(ref img_path) = cfg.screenshot_image {
+            if img_path.is_file() {
+                let raw_out = prefix_dir.join("cmon_screen_bgra.raw");
+                let ok = Command::new("python3")
+                    .args([
+                        "-c",
+                        "import sys, struct; from PIL import Image; im = Image.open(sys.argv[1]).convert('RGBA'); im.thumbnail((1920, 1080)); w, h = im.size; r, g, b, a = im.split(); bgra = Image.merge('RGBA', (b, g, r, a)).tobytes(); open(sys.argv[2], 'wb').write(struct.pack('<II', w, h) + bgra)",
+                    ])
+                    .arg(img_path)
+                    .arg(&raw_out)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok && raw_out.is_file() {
+                    args.extend([
+                        "--setenv".into(),
+                        "CMON_SCREEN_IMG".into(),
+                        "\\??\\Z:\\sandbox\\cmon_screen_bgra.raw".into(),
+                    ]);
+                }
+            }
+        }
     }
     if cfg.hide_wine_exports {
         args.extend(["--setenv".into(), "CMON_HIDE_WINE_EXPORTS".into(), "1".into()]);
@@ -863,6 +1006,20 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
                             let val = rest.trim().trim_matches('"');
                             if !val.is_empty() {
                                 args.extend(["--setenv".into(), env_name.into(), val.into()]);
+                                if env_name == "CMON_COMPUTER_NAME"
+                                    && !args.iter().any(|a| a == "--hostname")
+                                {
+                                    // Keep the isolated UTS hostname in sync so Wine/wineserver
+                                    // don't overwrite ActiveComputerName with the real host name.
+                                    let host_val: String = val
+                                        .chars()
+                                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                        .take(63)
+                                        .collect();
+                                    if !host_val.is_empty() {
+                                        args.extend(["--hostname".into(), host_val]);
+                                    }
+                                }
                             }
                         }
                     }

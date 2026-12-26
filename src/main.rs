@@ -1,5 +1,6 @@
 mod api_sigs;
 mod gui;
+mod mcp;
 mod runner;
 mod summary;
 mod trace;
@@ -181,6 +182,9 @@ enum Commands {
         /// Optional trace JSONL file to load on startup
         trace: Option<PathBuf>,
     },
+
+    /// Start CMon as an MCP (Model Context Protocol) JSON-RPC stdio server
+    Mcp,
 }
 
 fn print_calls(calls: &[trace::PairedCall], limit: usize) {
@@ -440,6 +444,7 @@ fn main() -> ExitCode {
                 fake_debugger: false,
                 insecure_tls,
                 block_screenshot: false,
+                screenshot_image: None,
                 fake_processes: decoys,
                 fake_discord: false,
                 fake_discord_user: "cmon_user".into(),
@@ -510,6 +515,7 @@ fn main() -> ExitCode {
         }),
         Commands::Cert { target, out } => cmd_cert(&target, out.as_deref()).map(|_| 0),
         Commands::Gui { trace } => gui::run_gui(trace).map(|_| 0),
+        Commands::Mcp => mcp::run_mcp_stdio().map(|_| 0),
     };
 
     match res {
