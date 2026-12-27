@@ -699,14 +699,95 @@ impl CMonApp {
                     d_changed = true;
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Avatar Hash:");
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut self.fake_discord_avatar)
+                            .hint_text("0 or avatar hash")
+                            .desired_width(180.0),
+                    )
+                    .changed()
+                {
+                    d_changed = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Guilds:").strong().small().color(COL_CALLER));
+                if ui.small_button("+ Add Guild").clicked() {
+                    let n = self.fake_discord_guilds.len() + 1;
+                    self.fake_discord_guilds.push((
+                        format!("Server {}", n),
+                        format!("1111111111111111{:02}", n),
+                    ));
+                    d_changed = true;
+                }
+            });
+            let mut del_guild: Option<usize> = None;
+            let guilds_len = self.fake_discord_guilds.len();
+            for (i, (gname, gid)) in self.fake_discord_guilds.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    if ui.add(TextEdit::singleline(gname).hint_text("Guild Name").desired_width(140.0)).changed() {
+                        d_changed = true;
+                    }
+                    if ui.add(TextEdit::singleline(gid).hint_text("Guild ID").desired_width(180.0)).changed() {
+                        d_changed = true;
+                    }
+                    if guilds_len > 1 && ui.small_button("×").clicked() {
+                        del_guild = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = del_guild {
+                self.fake_discord_guilds.remove(i);
+                d_changed = true;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Channels:").strong().small().color(COL_CALLER));
+                if ui.small_button("+ Add Channel").clicked() {
+                    let n = self.fake_discord_channels.len() + 1;
+                    self.fake_discord_channels.push((
+                        format!("channel-{}", n),
+                        format!("2222222222222222{:02}", n),
+                    ));
+                    d_changed = true;
+                }
+            });
+            let mut del_chan: Option<usize> = None;
+            let chans_len = self.fake_discord_channels.len();
+            for (i, (cname, cid)) in self.fake_discord_channels.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    if ui.add(TextEdit::singleline(cname).hint_text("Channel Name").desired_width(140.0)).changed() {
+                        d_changed = true;
+                    }
+                    if ui.add(TextEdit::singleline(cid).hint_text("Channel ID").desired_width(180.0)).changed() {
+                        d_changed = true;
+                    }
+                    if chans_len > 1 && ui.small_button("×").clicked() {
+                        del_chan = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = del_chan {
+                self.fake_discord_channels.remove(i);
+                d_changed = true;
+            }
             if d_changed {
                 self.save_startup_settings();
             }
             if self.fake_discord {
                 ui.label(
                     RichText::new(format!(
-                        "Armed: Discord.exe (user=\"{}\", id={}) + LevelDB token/email/phone canaries → \\\\.\\pipe\\discord-ipc-0..9",
-                        self.fake_discord_user, self.fake_discord_id
+                        "Armed: Discord.exe (user=\"{}\", id={}, avatar={}, {} guild(s), {} channel(s)) + LevelDB token/email/phone canaries → \\\\.\\pipe\\discord-ipc-0..9",
+                        self.fake_discord_user,
+                        self.fake_discord_id,
+                        self.fake_discord_avatar,
+                        self.fake_discord_guilds.len(),
+                        self.fake_discord_channels.len()
                     ))
                     .monospace()
                     .small()

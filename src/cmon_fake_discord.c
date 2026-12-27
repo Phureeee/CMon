@@ -14,10 +14,92 @@
  * - Logs all calls and JSON payloads to CMON_DISCORD_LOG.
  */
 
+struct fake_guild {
+    char id[64];
+    char name[128];
+};
+
+struct fake_channel {
+    char id[64];
+    char guild_id[64];
+    char name[128];
+};
+
 static char g_user[128] = "cmon_user";
 static char g_uid[64] = "123456789012345678";
 static char g_avatar[128] = "0";
+static struct fake_guild g_guilds[16];
+static int g_guild_count = 0;
+static struct fake_channel g_channels[32];
+static int g_channel_count = 0;
 static char g_log_path[MAX_PATH] = "";
+
+static void init_default_lists(void) {
+    if (g_guild_count == 0) {
+        strcpy(g_guilds[0].id, "111111111111111111");
+        strcpy(g_guilds[0].name, "CMon Server");
+        g_guild_count = 1;
+    }
+    if (g_channel_count == 0) {
+        strcpy(g_channels[0].id, "222222222222222222");
+        strcpy(g_channels[0].guild_id, g_guilds[0].id);
+        strcpy(g_channels[0].name, "general");
+        g_channel_count = 1;
+    }
+}
+
+/* Format: "name:id;name:id;..." */
+static void parse_guilds_env(const char *raw) {
+    char buf[2048];
+    strncpy(buf, raw, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    char *tok = strtok(buf, ";");
+    while (tok && g_guild_count < 16) {
+        while (*tok == ' ') tok++;
+        char *sep = strrchr(tok, ':');
+        if (sep && sep != tok) {
+            *sep = 0;
+            const char *name = tok;
+            const char *id = sep + 1;
+            if (name[0] && id[0]) {
+                snprintf(g_guilds[g_guild_count].name, sizeof(g_guilds[0].name), "%s", name);
+                snprintf(g_guilds[g_guild_count].id, sizeof(g_guilds[0].id), "%s", id);
+                g_guild_count++;
+            }
+        }
+        tok = strtok(NULL, ";");
+    }
+}
+
+/* Format: "name:id[:guild_id];..." */
+static void parse_channels_env(const char *raw) {
+    char buf[4096];
+    strncpy(buf, raw, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    char *tok = strtok(buf, ";");
+    while (tok && g_channel_count < 32) {
+        while (*tok == ' ') tok++;
+        char *c1 = strchr(tok, ':');
+        if (c1 && c1 != tok) {
+            *c1 = 0;
+            char *c2 = strchr(c1 + 1, ':');
+            const char *name = tok;
+            const char *id = c1 + 1;
+            const char *gid = (g_guild_count > 0) ? g_guilds[0].id : "111111111111111111";
+            if (c2) {
+                *c2 = 0;
+                if (c2[1]) gid = c2 + 1;
+            }
+            if (name[0] && id[0]) {
+                snprintf(g_channels[g_channel_count].name, sizeof(g_channels[0].name), "%s", name);
+                snprintf(g_channels[g_channel_count].id, sizeof(g_channels[0].id), "%s", id);
+                snprintf(g_channels[g_channel_count].guild_id, sizeof(g_channels[0].guild_id), "%s", gid);
+                g_channel_count++;
+            }
+        }
+        tok = strtok(NULL, ";");
+    }
+}
 static CRITICAL_SECTION g_log_cs;
 
 static void log_line(const char *tag, const char *msg) {
@@ -192,16 +274,62 @@ static DWORD WINAPI pipe_server_thread(LPVOID param) {
                         cmd, evt, nonce_json
                     );
                 } else if (!strcmp(cmd, "GET_GUILDS")) {
+                    char list_buf[3072];
+                    int lp = 0;
+                    for (int gi = 0; gi < g_guild_count && lp < (int)sizeof(list_buf) - 256; gi++) {
+                        if (gi > 0) list_buf[lp++] = ',';
+                        lp += snprintf(list_buf + lp, sizeof(list_buf) - lp,
+                                       "{\"id\":\"%s\",\"name\":\"%s\",\"icon_url\":null}",
+                                       g_guilds[gi].id, g_guilds[gi].name);
+                    }
+                    list_buf[lp] = 0;
                     rlen = snprintf(
                         resp, sizeof(resp),
-                        "{\"cmd\":\"GET_GUILDS\",\"data\":{\"guilds\":[]},\"evt\":null,\"nonce\":%s}",
-                        nonce_json
+                        "{\"cmd\":\"GET_GUILDS\",\"data\":{\"guilds\":[%s]},\"evt\":null,\"nonce\":%s}",
+                        list_buf, nonce_json
+                    );
+                } else if (!strcmp(cmd, "GET_GUILD")) {
+                    char req_gid[64];
+                    extract_json_str(payload, "guild_id", req_gid, sizeof(req_gid));
+                    int picked = 0;
+                    for (int gi = 0; gi < g_guild_count; gi++) {
+                        if (req_gid[0] && !strcmp(g_guilds[gi].id, req_gid)) { picked = gi; break; }
+                    }
+                    rlen = snprintf(
+                        resp, sizeof(resp),
+                        "{\"cmd\":\"GET_GUILD\",\"data\":{\"id\":\"%s\",\"name\":\"%s\",\"icon_url\":null,\"members\":[],\"vanity_url_code\":null},\"evt\":null,\"nonce\":%s}",
+                        g_guilds[picked].id, g_guilds[picked].name, nonce_json
                     );
                 } else if (!strcmp(cmd, "GET_CHANNELS")) {
+                    char req_gid[64];
+                    extract_json_str(payload, "guild_id", req_gid, sizeof(req_gid));
+                    char list_buf[3072];
+                    int lp = 0, added = 0;
+                    for (int ci = 0; ci < g_channel_count && lp < (int)sizeof(list_buf) - 256; ci++) {
+                        if (req_gid[0] && strcmp(g_channels[ci].guild_id, req_gid) != 0) continue;
+                        if (added > 0) list_buf[lp++] = ',';
+                        lp += snprintf(list_buf + lp, sizeof(list_buf) - lp,
+                                       "{\"id\":\"%s\",\"guild_id\":\"%s\",\"name\":\"%s\",\"type\":0}",
+                                       g_channels[ci].id, g_channels[ci].guild_id, g_channels[ci].name);
+                        added++;
+                    }
+                    list_buf[lp] = 0;
                     rlen = snprintf(
                         resp, sizeof(resp),
-                        "{\"cmd\":\"GET_CHANNELS\",\"data\":{\"channels\":[]},\"evt\":null,\"nonce\":%s}",
-                        nonce_json
+                        "{\"cmd\":\"GET_CHANNELS\",\"data\":{\"channels\":[%s]},\"evt\":null,\"nonce\":%s}",
+                        list_buf, nonce_json
+                    );
+                } else if (!strcmp(cmd, "GET_CHANNEL")) {
+                    char req_cid[64];
+                    extract_json_str(payload, "channel_id", req_cid, sizeof(req_cid));
+                    int picked = 0;
+                    for (int ci = 0; ci < g_channel_count; ci++) {
+                        if (req_cid[0] && !strcmp(g_channels[ci].id, req_cid)) { picked = ci; break; }
+                    }
+                    rlen = snprintf(
+                        resp, sizeof(resp),
+                        "{\"cmd\":\"GET_CHANNEL\",\"data\":{\"id\":\"%s\",\"guild_id\":\"%s\",\"name\":\"%s\",\"type\":0,\"topic\":\"\"},\"evt\":null,\"nonce\":%s}",
+                        g_channels[picked].id, g_channels[picked].guild_id, g_channels[picked].name, nonce_json
                     );
                 } else if (!strcmp(cmd, "SET_ACTIVITY")) {
                     rlen = snprintf(
@@ -260,6 +388,34 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int showCmd)
     if (n > 0 && n < sizeof(g_uid)) strcpy(g_uid, tmp);
     n = GetEnvironmentVariableA("CMON_DISCORD_AVATAR", tmp, sizeof(tmp));
     if (n > 0 && n < sizeof(g_avatar)) strcpy(g_avatar, tmp);
+    {
+        char big[4096];
+        DWORD gn = GetEnvironmentVariableA("CMON_DISCORD_GUILDS", big, sizeof(big));
+        if (gn > 0 && gn < sizeof(big)) parse_guilds_env(big);
+        else {
+            char gid[64] = "", gname[128] = "";
+            if (GetEnvironmentVariableA("CMON_DISCORD_GUILD_ID", gid, sizeof(gid)) > 0 &&
+                GetEnvironmentVariableA("CMON_DISCORD_GUILD_NAME", gname, sizeof(gname)) > 0) {
+                snprintf(g_guilds[0].id, sizeof(g_guilds[0].id), "%s", gid);
+                snprintf(g_guilds[0].name, sizeof(g_guilds[0].name), "%s", gname);
+                g_guild_count = 1;
+            }
+        }
+        gn = GetEnvironmentVariableA("CMON_DISCORD_CHANNELS", big, sizeof(big));
+        if (gn > 0 && gn < sizeof(big)) parse_channels_env(big);
+        else {
+            char cid[64] = "", cname[128] = "";
+            if (GetEnvironmentVariableA("CMON_DISCORD_CHANNEL_ID", cid, sizeof(cid)) > 0 &&
+                GetEnvironmentVariableA("CMON_DISCORD_CHANNEL_NAME", cname, sizeof(cname)) > 0) {
+                snprintf(g_channels[0].id, sizeof(g_channels[0].id), "%s", cid);
+                snprintf(g_channels[0].name, sizeof(g_channels[0].name), "%s", cname);
+                snprintf(g_channels[0].guild_id, sizeof(g_channels[0].guild_id), "%s",
+                         g_guild_count > 0 ? g_guilds[0].id : "111111111111111111");
+                g_channel_count = 1;
+            }
+        }
+    }
+    init_default_lists();
     n = GetEnvironmentVariableA("CMON_DISCORD_LOG", tmp, sizeof(tmp));
     if (n > 0 && n < sizeof(g_log_path)) strcpy(g_log_path, tmp);
 

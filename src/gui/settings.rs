@@ -70,6 +70,59 @@ impl CMonApp {
                     self.fake_discord_token = s.trim().to_string();
                 }
             }
+            if let Some(s) = v.get("fake_discord_avatar").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_avatar = s.trim().to_string();
+                }
+            }
+            if let Some(s) = v.get("fake_discord_guild_id").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_guild_id = s.trim().to_string();
+                }
+            }
+            if let Some(s) = v.get("fake_discord_guild_name").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_guild_name = s.trim().to_string();
+                }
+            }
+            if let Some(s) = v.get("fake_discord_channel_id").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_channel_id = s.trim().to_string();
+                }
+            }
+            if let Some(s) = v.get("fake_discord_channel_name").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    self.fake_discord_channel_name = s.trim().to_string();
+                }
+            }
+            if let Some(arr) = v.get("fake_discord_guilds").and_then(|x| x.as_array()) {
+                let parsed: Vec<(String, String)> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        let a = item.as_array()?;
+                        let name = a.first()?.as_str()?.trim().to_string();
+                        let id = a.get(1)?.as_str()?.trim().to_string();
+                        if name.is_empty() || id.is_empty() { None } else { Some((name, id)) }
+                    })
+                    .collect();
+                if !parsed.is_empty() {
+                    self.fake_discord_guilds = parsed;
+                }
+            }
+            if let Some(arr) = v.get("fake_discord_channels").and_then(|x| x.as_array()) {
+                let parsed: Vec<(String, String)> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        let a = item.as_array()?;
+                        let name = a.first()?.as_str()?.trim().to_string();
+                        let id = a.get(1)?.as_str()?.trim().to_string();
+                        if name.is_empty() || id.is_empty() { None } else { Some((name, id)) }
+                    })
+                    .collect();
+                if !parsed.is_empty() {
+                    self.fake_discord_channels = parsed;
+                }
+            }
             if let Some(b) = v.get("dump_mem_dll").and_then(|x| x.as_bool()) {
                 self.dump_mem_dll = b;
             }
@@ -174,6 +227,13 @@ impl CMonApp {
                 "fake_discord_user": self.fake_discord_user,
                 "fake_discord_id": self.fake_discord_id,
                 "fake_discord_token": self.fake_discord_token,
+                "fake_discord_avatar": self.fake_discord_avatar,
+                "fake_discord_guild_id": self.fake_discord_guild_id,
+                "fake_discord_guild_name": self.fake_discord_guild_name,
+                "fake_discord_channel_id": self.fake_discord_channel_id,
+                "fake_discord_channel_name": self.fake_discord_channel_name,
+                "fake_discord_guilds": self.fake_discord_guilds.iter().map(|(n, i)| serde_json::json!([n, i])).collect::<Vec<_>>(),
+                "fake_discord_channels": self.fake_discord_channels.iter().map(|(n, i)| serde_json::json!([n, i])).collect::<Vec<_>>(),
                 "dump_mem_dll": self.dump_mem_dll,
                 "clean_mem_dll": self.clean_mem_dll,
                 "pc_trust": self.pc_trust,

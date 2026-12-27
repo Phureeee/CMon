@@ -192,6 +192,9 @@ impl CMonApp {
         self.discord_last_msg.clear();
         self.pc_trust_hits = 0;
         self.pc_trust_last_msg.clear();
+        self.dk_findings.clear();
+        self.dk_job = None;
+        self.dk_status = "Ready".into();
     }
 
     pub(super) fn run_target_exe(&mut self, path: PathBuf) {
@@ -564,6 +567,13 @@ impl CMonApp {
             fake_discord_user: self.fake_discord_user.clone(),
             fake_discord_id: self.fake_discord_id.clone(),
             fake_discord_token: self.fake_discord_token.clone(),
+            fake_discord_avatar: self.fake_discord_avatar.clone(),
+            fake_discord_guild_id: self.fake_discord_guild_id.clone(),
+            fake_discord_guild_name: self.fake_discord_guild_name.clone(),
+            fake_discord_channel_id: self.fake_discord_channel_id.clone(),
+            fake_discord_channel_name: self.fake_discord_channel_name.clone(),
+            fake_discord_guilds: self.fake_discord_guilds.clone(),
+            fake_discord_channels: self.fake_discord_channels.clone(),
             dump_mem_dll: self.dump_mem_dll,
             clean_mem_dll: self.clean_mem_dll,
             pc_trust: self.pc_trust,
@@ -612,6 +622,9 @@ impl CMonApp {
         self.discord_last_msg.clear();
         self.pc_trust_hits = 0;
         self.pc_trust_last_msg.clear();
+        self.dk_findings.clear();
+        self.dk_job = None;
+        self.dk_status = "Ready".into();
         self.captured_certs.clear();
         self.synced_cert_hosts.clear();
         self.last_summary_update = Instant::now() - Duration::from_secs(1);
@@ -971,6 +984,14 @@ impl CMonApp {
                                             }
                                             if resolved_host != raw_host {
                                                 val["host"] = serde_json::Value::String(resolved_host.clone());
+                                            }
+                                            let already_seen = self.captured_certs.iter().any(|existing| {
+                                                let eh = existing.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                                                let es = existing.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                                                eh.eq_ignore_ascii_case(&resolved_host) && es == subj
+                                            });
+                                            if already_seen {
+                                                continue;
                                             }
                                             self.log_console(format!("[cert] {} ({}) {}", resolved_host, proto, subj));
                                             if self.mock_cert_sync {

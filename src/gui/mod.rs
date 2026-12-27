@@ -1,4 +1,6 @@
 mod dropped;
+mod dynamic_keys;
+mod key_lab;
 mod runner_ctrl;
 mod settings;
 mod summary_about;
@@ -24,6 +26,8 @@ enum CenterTab {
     Flows,
     Stats,
     DroppedFiles,
+    DynamicKeys,
+    KeyLab,
     Tools,
     About,
 }
@@ -311,6 +315,13 @@ pub struct CMonApp {
     fake_discord_user: String,
     fake_discord_id: String,
     fake_discord_token: String,
+    fake_discord_avatar: String,
+    fake_discord_guild_id: String,
+    fake_discord_guild_name: String,
+    fake_discord_channel_id: String,
+    fake_discord_channel_name: String,
+    fake_discord_guilds: Vec<(String, String)>,
+    fake_discord_channels: Vec<(String, String)>,
     dump_mem_dll: bool,
     clean_mem_dll: bool,
     discord_log_path: Option<PathBuf>,
@@ -360,6 +371,34 @@ pub struct CMonApp {
     dropped_search: String,
     dropped_preview: String,
     dropped_preview_title: String,
+
+    // Dynamic Keys scanner tab
+    dk_selected: [bool; dynamic_keys::KEY_ALGO_COUNT],
+    dk_scan_trace: bool,
+    dk_scan_exe: bool,
+    dk_scan_mem: bool,
+    dk_findings: Vec<dynamic_keys::DynamicKeyFinding>,
+    dk_job: Option<thread::JoinHandle<Vec<dynamic_keys::DynamicKeyFinding>>>,
+    dk_status: String,
+    dk_search: String,
+
+    // Key Lab tester tab
+    lab_mode: key_lab::LabMode,
+    lab_hash_idx: usize,
+    lab_cipher_idx: usize,
+    lab_no_padding: bool,
+    lab_input_fmt: key_lab::InputFmt,
+    lab_key_fmt: key_lab::InputFmt,
+    lab_iv_fmt: key_lab::InputFmt,
+    lab_input: String,
+    lab_key: String,
+    lab_iv: String,
+    lab_expected: String,
+    lab_out_hex: String,
+    lab_out_b64: String,
+    lab_out_text: String,
+    lab_error: String,
+    lab_match: Option<bool>,
 
     // Cached indexes
     top_apis: Vec<(String, usize)>,
@@ -497,6 +536,13 @@ impl CMonApp {
             fake_discord_user: "cmon_user".into(),
             fake_discord_id: "123456789012345678".into(),
             fake_discord_token: "CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN123456".into(),
+            fake_discord_avatar: "0".into(),
+            fake_discord_guild_id: "111111111111111111".into(),
+            fake_discord_guild_name: "CMon Server".into(),
+            fake_discord_channel_id: "222222222222222222".into(),
+            fake_discord_channel_name: "general".into(),
+            fake_discord_guilds: vec![("CMon Server".into(), "111111111111111111".into())],
+            fake_discord_channels: vec![("general".into(), "222222222222222222".into())],
             dump_mem_dll: true,
             clean_mem_dll: true,
             discord_log_path: None,
@@ -543,6 +589,30 @@ impl CMonApp {
             dropped_search: String::new(),
             dropped_preview: String::new(),
             dropped_preview_title: String::new(),
+            dk_selected: [true; dynamic_keys::KEY_ALGO_COUNT],
+            dk_scan_trace: true,
+            dk_scan_exe: true,
+            dk_scan_mem: true,
+            dk_findings: Vec::new(),
+            dk_job: None,
+            dk_status: "Ready".into(),
+            dk_search: String::new(),
+            lab_mode: key_lab::LabMode::Hash,
+            lab_hash_idx: 0,
+            lab_cipher_idx: 0,
+            lab_no_padding: false,
+            lab_input_fmt: key_lab::InputFmt::Text,
+            lab_key_fmt: key_lab::InputFmt::Hex,
+            lab_iv_fmt: key_lab::InputFmt::Hex,
+            lab_input: String::new(),
+            lab_key: String::new(),
+            lab_iv: String::new(),
+            lab_expected: String::new(),
+            lab_out_hex: String::new(),
+            lab_out_b64: String::new(),
+            lab_out_text: String::new(),
+            lab_error: String::new(),
+            lab_match: None,
             top_apis: Vec::new(),
             top_callers: Vec::new(),
             top_dlls: Vec::new(),
@@ -631,6 +701,13 @@ impl eframe::App for CMonApp {
                         CenterTab::DroppedFiles,
                         format!("Dropped Files ({})", self.dropped_files.len()),
                     );
+                    let dk_label = if self.dk_findings.is_empty() {
+                        "Dynamic Keys".to_string()
+                    } else {
+                        format!("Dynamic Keys ({})", self.dk_findings.len())
+                    };
+                    ui.selectable_value(&mut self.center_tab, CenterTab::DynamicKeys, dk_label);
+                    ui.selectable_value(&mut self.center_tab, CenterTab::KeyLab, "Key Lab");
                     let active_decoys = self.decoy_presets.iter().filter(|(_, on)| *on).count();
                     let tools_label = if active_decoys > 0 {
                         format!("Tools ({} decoys)", active_decoys)
@@ -647,6 +724,8 @@ impl eframe::App for CMonApp {
                     CenterTab::Flows => self.render_flows_tab(ui),
                     CenterTab::Stats => self.render_stats_tab(ui),
                     CenterTab::DroppedFiles => self.render_dropped_files_tab(ui),
+                    CenterTab::DynamicKeys => self.render_dynamic_keys_tab(ui),
+                    CenterTab::KeyLab => self.render_key_lab_tab(ui),
                     CenterTab::Tools => self.render_tools_tab(ui),
                     CenterTab::About => self.render_about_tab(ui),
                 }
@@ -698,6 +777,12 @@ fn format_hexdump(hex: &str) -> String {
 
 impl Drop for CMonApp {
     fn drop(&mut self) {
+        if let Some(pid) = self.child_pid.take() {
+            let pid_s = pid.to_string();
+            let _ = Command::new("pkill").args(["-KILL", "-P", &pid_s]).status();
+            let _ = Command::new("kill").args(["-KILL", &pid_s]).status();
+        }
+        self.stop_mcp_server();
         self.stop_mitmweb();
     }
 }

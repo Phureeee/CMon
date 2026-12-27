@@ -38,6 +38,13 @@ pub struct RunConfig {
     pub fake_discord_user: String,
     pub fake_discord_id: String,
     pub fake_discord_token: String,
+    pub fake_discord_avatar: String,
+    pub fake_discord_guild_id: String,
+    pub fake_discord_guild_name: String,
+    pub fake_discord_channel_id: String,
+    pub fake_discord_channel_name: String,
+    pub fake_discord_guilds: Vec<(String, String)>,   // (name, id)
+    pub fake_discord_channels: Vec<(String, String)>, // (name, id)
     pub dump_mem_dll: bool,
     pub clean_mem_dll: bool,
     pub pc_trust: bool,
@@ -77,6 +84,13 @@ impl Default for RunConfig {
             fake_discord_user: "cmon_user".into(),
             fake_discord_id: "123456789012345678".into(),
             fake_discord_token: "CMONFAKE.DUMMYTOKEN.NOTAREALDISCORDTOKEN123456".into(),
+            fake_discord_avatar: "0".into(),
+            fake_discord_guild_id: "111111111111111111".into(),
+            fake_discord_guild_name: "CMon Server".into(),
+            fake_discord_channel_id: "222222222222222222".into(),
+            fake_discord_channel_name: "general".into(),
+            fake_discord_guilds: vec![("CMon Server".into(), "111111111111111111".into())],
+            fake_discord_channels: vec![("general".into(), "222222222222222222".into())],
             dump_mem_dll: true,
             clean_mem_dll: true,
             pc_trust: false,
@@ -844,11 +858,36 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
         } else {
             cfg.fake_discord_token.trim()
         };
+        let d_avatar = if cfg.fake_discord_avatar.trim().is_empty() {
+            "0"
+        } else {
+            cfg.fake_discord_avatar.trim()
+        };
+        let d_gid = if cfg.fake_discord_guild_id.trim().is_empty() {
+            "111111111111111111"
+        } else {
+            cfg.fake_discord_guild_id.trim()
+        };
+        let d_gname = if cfg.fake_discord_guild_name.trim().is_empty() {
+            "CMon Server"
+        } else {
+            cfg.fake_discord_guild_name.trim()
+        };
+        let d_cid = if cfg.fake_discord_channel_id.trim().is_empty() {
+            "222222222222222222"
+        } else {
+            cfg.fake_discord_channel_id.trim()
+        };
+        let d_cname = if cfg.fake_discord_channel_name.trim().is_empty() {
+            "general"
+        } else {
+            cfg.fake_discord_channel_name.trim()
+        };
         // Also populate Discord's Sentry scope_v3.json and Local Storage LevelDB canary files
         // inside the isolated prefix so apps reading user ID/username/email/token from disk are caught.
         let scope_json = format!(
-            "{{\"scope\":{{\"user\":{{\"id\":\"{}\",\"username\":\"{}\",\"email\":\"{}@example.com\",\"phone\":\"+10005550199\"}}}}}}\n",
-            d_id, d_user, d_user
+            "{{\"scope\":{{\"user\":{{\"id\":\"{}\",\"username\":\"{}\",\"avatar\":\"{}\",\"email\":\"{}@example.com\",\"phone\":\"+10005550199\"}}}}}}\n",
+            d_id, d_user, d_avatar, d_user
         );
         let leveldb_canary = format!(
             "\"token\":\"{}\"\n\"email\":\"{}@example.com\"\n\"phone\":\"+10005550199\"\n\"mfa_enabled\":true\n\"username\":\"{}\"\n\"id\":\"{}\"\n",
@@ -869,6 +908,26 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
                 let _ = fs::write(ldb_dir.join("000005.ldb"), &leveldb_canary);
             }
         }
+        let guilds_env = if cfg.fake_discord_guilds.is_empty() {
+            format!("{}:{}", d_gname, d_gid)
+        } else {
+            cfg.fake_discord_guilds
+                .iter()
+                .filter(|(n, i)| !n.trim().is_empty() && !i.trim().is_empty())
+                .map(|(n, i)| format!("{}:{}", n.trim().replace([';', ':'], " "), i.trim()))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let channels_env = if cfg.fake_discord_channels.is_empty() {
+            format!("{}:{}:{}", d_cname, d_cid, d_gid)
+        } else {
+            cfg.fake_discord_channels
+                .iter()
+                .filter(|(n, i)| !n.trim().is_empty() && !i.trim().is_empty())
+                .map(|(n, i)| format!("{}:{}:{}", n.trim().replace([';', ':'], " "), i.trim(), d_gid))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
         if let Some(discord_bin) = find_overlay_file("cmon_fake_discord.exe") {
             let (rel_host, win_path) = decoy_install_path("Discord.exe");
             let dst = prefix_dir.join(rel_host);
@@ -885,6 +944,27 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
                     "--setenv".into(),
                     "CMON_DISCORD_ID".into(),
                     d_id.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_AVATAR".into(),
+                    d_avatar.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_GUILD_ID".into(),
+                    d_gid.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_GUILD_NAME".into(),
+                    d_gname.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_CHANNEL_ID".into(),
+                    d_cid.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_CHANNEL_NAME".into(),
+                    d_cname.into(),
+                    "--setenv".into(),
+                    "CMON_DISCORD_GUILDS".into(),
+                    guilds_env,
+                    "--setenv".into(),
+                    "CMON_DISCORD_CHANNELS".into(),
+                    channels_env,
                     "--setenv".into(),
                     "CMON_DISCORD_LOG".into(),
                     "Z:\\cmon_out\\discord_ipc.log".into(),

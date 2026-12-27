@@ -248,7 +248,7 @@ impl CMonApp {
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new("Version 91.23441.658383 (beta) Linux (x64)")
+                                RichText::new("Version 92.2612.2026 DevRes Linux (x64)")
                                     .size(13.0)
                                     .color(Color32::from_rgb(205, 208, 214)),
                             );
@@ -259,7 +259,7 @@ impl CMonApp {
                                     .color(Color32::from_rgb(190, 194, 200)),
                             );
                             ui.label(
-                                RichText::new("License expires on Null")
+                                RichText::new("License expires on Never")
                                     .size(12.5)
                                     .color(Color32::from_rgb(190, 194, 200)),
                             );
@@ -279,7 +279,7 @@ impl CMonApp {
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new("© 2026 CMon PBC")
+                                RichText::new("© 2026 CMon Right SA")
                                     .size(12.5)
                                     .color(Color32::from_rgb(175, 179, 186)),
                             );
