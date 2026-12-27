@@ -45,6 +45,7 @@ git -C proton-wine-src apply --check ../patches/current-wine.patch
 
 ## Project files
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) contains the full technical architecture, module map, overlay reference, environment variables, MCP server API, and build commands.
 - [src/](src/) contains the Rust GUI, CLI, sandbox launcher, and trace analysis code.
 - [assets/](assets/) contains the app icon and Windows API signature data.
 - [tests/](tests/) includes example traces and a Windows file I/O test program.
