@@ -348,6 +348,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 mock_certs: Vec::new(),
                 mock_cert_sync: false,
                 hide_wine_exports: bool_arg(args, "hide_wine_exports", true),
+                launch_via_explorer: bool_arg(args, "launch_via_explorer", false),
             };
 
             let mut prep = match runner::prepare_bwrap_command(&cfg) {

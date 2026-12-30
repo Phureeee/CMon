@@ -137,7 +137,7 @@ CMon exposes the same JSON-RPC 2.0 MCP interface (`protocolVersion: "2024-11-05"
 {
   "mcpServers": {
     "cmon": {
-      "command": "/home/phuree/Documents/Projects/CMon/target/release/cmon",
+      "command": "/path/to/CMon/target/release/cmon",
       "args": ["mcp"]
     }
   }

@@ -1,11 +1,179 @@
 use super::*;
 
 impl CMonApp {
+    pub(super) fn pc_profile_dir(name: &str) -> PathBuf {
+        let safe: String = name
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() { "default".into() } else { safe };
+        crate::runner::cmon_cache_dir().join("pc_profiles").join(safe)
+    }
+
     pub(super) fn render_tools_tab(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical()
             .id_salt("tools_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new("PC Profiler (Persistent Prefix & HWID)")
+                .strong()
+                .size(15.0)
+                .color(COL_ACCENT),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Active Profile:");
+                    let current_label = self
+                        .active_pc_profile
+                        .clone()
+                        .unwrap_or_else(|| "Ephemeral (fresh each run)".into());
+                    let mut picked: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt("pc_profiler_combo")
+                        .selected_text(current_label)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.active_pc_profile.is_none(),
+                                    "Ephemeral (fresh each run)",
+                                )
+                                .clicked()
+                            {
+                                picked = Some(None);
+                            }
+                            for prof in &self.reg_profiles {
+                                let sel = self.active_pc_profile.as_deref() == Some(prof.name.as_str());
+                                if ui.selectable_label(sel, &prof.name).clicked() {
+                                    picked = Some(Some(prof.name.clone()));
+                                }
+                            }
+                        });
+                    if let Some(choice) = picked {
+                        self.active_pc_profile = choice.clone();
+                        if let Some(ref name) = choice {
+                            if let Some(prof) = self.reg_profiles.iter().find(|p| &p.name == name).cloned() {
+                                self.apply_reg_profile_struct(&prof);
+                                self.apply_reg_profile = true;
+                            }
+                        }
+                        self.save_startup_settings();
+                    }
+
+                    if let Some(ref active) = self.active_pc_profile.clone() {
+                        let pfx_dir = Self::pc_profile_dir(active);
+                        if ui
+                            .button("Randomize HWID")
+                            .on_hover_text("Randomizes MachineGuid, ComputerName, BIOS, and BaseBoard for this profile while keeping downloaded files in its prefix")
+                            .clicked()
+                        {
+                            self.randomize_reg_profile();
+                            self.apply_reg_profile = true;
+                            let snap = self.snapshot_reg_profile(active.clone());
+                            if let Some(existing) = self.reg_profiles.iter_mut().find(|p| &p.name == active) {
+                                *existing = snap;
+                            } else {
+                                self.reg_profiles.push(snap);
+                            }
+                            self.save_reg_profiles();
+                            self.log_console(format!("[profiler] Randomized HWID for '{}'", active));
+                        }
+                        if ui.button("Open C:\\").clicked() {
+                            let drive_c = pfx_dir.join("drive_c");
+                            let _ = std::fs::create_dir_all(&drive_c);
+                            let _ = Command::new("xdg-open").arg(&drive_c).spawn();
+                        }
+                        if ui
+                            .button("Reset Prefix")
+                            .on_hover_text("Deletes the saved C:\\ files for this profile (keeps HWID) so next run starts clean")
+                            .clicked()
+                        {
+                            let _ = std::fs::remove_dir_all(&pfx_dir);
+                            self.log_console(format!("[profiler] Reset prefix for '{}'", active));
+                        }
+                        if ui.button("Delete").clicked() {
+                            let _ = std::fs::remove_dir_all(&pfx_dir);
+                            self.reg_profiles.retain(|p| &p.name != active);
+                            self.save_reg_profiles();
+                            self.active_pc_profile = None;
+                            self.save_startup_settings();
+                            self.log_console(format!("[profiler] Deleted profile '{}'", active));
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("New Profile:");
+                    ui.add(
+                        TextEdit::singleline(&mut self.pc_profile_new_name)
+                            .hint_text("e.g. pc-alpha")
+                            .desired_width(160.0),
+                    );
+                    if ui
+                        .button("Create + Randomize HWID")
+                        .on_hover_text("Creates a persistent Wine prefix with a freshly randomized HWID profile")
+                        .clicked()
+                    {
+                        let name = self.pc_profile_new_name.trim().to_string();
+                        if !name.is_empty() {
+                            self.randomize_reg_profile();
+                            self.apply_reg_profile = true;
+                            let snap = self.snapshot_reg_profile(name.clone());
+                            if let Some(existing) = self.reg_profiles.iter_mut().find(|p| p.name == name) {
+                                *existing = snap;
+                            } else {
+                                self.reg_profiles.push(snap);
+                            }
+                            self.save_reg_profiles();
+                            let dir = Self::pc_profile_dir(&name);
+                            let _ = std::fs::create_dir_all(&dir);
+                            self.active_pc_profile = Some(name.clone());
+                            self.pc_profile_new_name.clear();
+                            self.save_startup_settings();
+                            self.log_console(format!(
+                                "[profiler] Created persistent profile '{}' at {}",
+                                name,
+                                dir.display()
+                            ));
+                        }
+                    }
+                });
+
+                if let Some(ref active) = self.active_pc_profile {
+                    let dir = Self::pc_profile_dir(active);
+                    let seeded = dir.join("system.reg").is_file();
+                    ui.label(
+                        RichText::new(format!(
+                            "Prefix: {}  [{}]  • Downloads, updates, and AppData persist across runs",
+                            dir.display(),
+                            if seeded { "Ready" } else { "Will seed on next run" }
+                        ))
+                        .small()
+                        .monospace()
+                        .color(if seeded { COL_RET } else { COL_DIM }),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Ephemeral mode: a fresh throwaway prefix is created every run. Pick or create a PC Profile to keep downloaded files & HWID.",
+                        )
+                        .small()
+                        .color(COL_DIM),
+                    );
+                }
+            });
+        });
+        ui.separator();
+
         egui::CollapsingHeader::new(
             RichText::new("Startup & Protection").strong().size(15.0).color(COL_ACCENT),
         )
@@ -50,6 +218,16 @@ impl CMonApp {
                     &mut self.show_load_popup,
                     "Show Load Executable popup when opening / dropping .exe",
                 )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.launch_via_explorer,
+                    "Launch via explorer.exe (persistent desktop parent)",
+                )
+                .on_hover_text("Runs GUI targets under Wine's persistent explorer.exe /desktop=CMon,1280x720 so parent-process checks see a running C:\\windows\\explorer.exe")
                 .changed()
             {
                 changed = true;

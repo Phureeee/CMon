@@ -178,6 +178,74 @@ impl CMonApp {
         });
         ui.separator();
 
+        egui::CollapsingHeader::new(
+            RichText::new("Dump & Bump").strong().size(14.0).color(COL_ACCENT),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Dump Target Image")
+                        .on_hover_text("Dumps the running target .exe/.dll straight from /proc/<pid>/mem, realigns sections, updates ImageBase, and resets IAT")
+                        .clicked()
+                    {
+                        let snap_dir = PathBuf::from(self.trace_path.trim())
+                            .parent()
+                            .map(|p| p.join("snapshots"))
+                            .unwrap_or_else(|| crate::runner::cmon_cache_dir().join("snapshots"));
+                        match crate::runner::dump_live_target_image(
+                            &self.exe_path,
+                            &snap_dir,
+                            self.clean_mem_dll,
+                        ) {
+                            Ok((_path, report)) => {
+                                self.log_console(format!("[memdump] {}", report));
+                                self.refresh_dropped_files();
+                            }
+                            Err(e) => {
+                                self.log_console(format!("[memdump] Error: {}", e));
+                            }
+                        }
+                    }
+                    if ui
+                        .button("Export IDA Script (.py)")
+                        .on_hover_text("Generates an IDAPython script that follows E8 rel32 VMProtect/packer stubs from trace.jsonl, renames them to real APIs, and comments call sites")
+                        .clicked()
+                    {
+                        let stem = PathBuf::from(self.exe_path.trim())
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "target".into());
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(format!("{}_ida_fix.py", stem))
+                            .add_filter("IDAPython Script", &["py"])
+                            .save_file()
+                        {
+                            match crate::runner::export_ida_script(&self.exe_path, &self.calls, &path) {
+                                Ok(n) => {
+                                    self.log_console(format!(
+                                        "[ida] Exported {} resolved call sites / import stubs to {}",
+                                        n,
+                                        path.display()
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.log_console(format!("[ida] Export error: {}", e));
+                                }
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Dump unpacked PE from live memory & export IDAPython import-stub fixes")
+                            .small()
+                            .color(COL_DIM),
+                    );
+                });
+            });
+        });
+        ui.separator();
+
         if self.active_prefix_dir.is_none() {
             ui.label(
                 RichText::new("Run a Windows .exe first to explore files it creates or drops inside C:\\.")

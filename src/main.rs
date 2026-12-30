@@ -474,6 +474,7 @@ fn main() -> ExitCode {
                     .collect(),
                 mock_cert_sync: false,
                 hide_wine_exports: true,
+                launch_via_explorer: false,
             };
             runner::prepare_bwrap_command(&cfg).and_then(|mut prep| {
                 if let Some(mut rcmd) = prep.reg_import_cmd.take() {

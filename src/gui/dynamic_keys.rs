@@ -183,6 +183,14 @@ fn scan_bytes_for_keys(
         for off in find_bytes(data, &[0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20], 8) {
             push_sig(out, "Ed25519", "Asymmetric", "Private Key (DER)", off, 48);
         }
+        // Curve25519 field prime (2^255 - 19, little-endian) — catches statically compiled Ed25519/X25519
+        for off in find_bytes(data, &[0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 4) {
+            push_sig(out, "Ed25519/X25519", "Asymmetric", "Curve25519 Prime (2^255-19)", off, 32);
+        }
+        // Ed25519 group order L (little-endian prefix)
+        for off in find_bytes(data, &[0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14], 4) {
+            push_sig(out, "Ed25519", "Asymmetric", "Group Order L Constant", off, 32);
+        }
         for off in find_bytes(data, b"ed25519", 4) {
             let end = (off + 32).min(data.len());
             out.push(DynamicKeyFinding {
@@ -269,10 +277,39 @@ fn scan_bytes_for_keys(
         for off in find_bytes(data, &[0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e], 4) {
             push_sig(out, "AES", "Symmetric", "AES Inv S-Box Table", off, 32);
         }
+        // AES Te0 T-table prefix (OpenSSL / mbedTLS / BoringSSL / Go)
+        for off in find_bytes(data, &[0xc6, 0x63, 0x63, 0xa5, 0xf8, 0x7c, 0x7c, 0x84], 4) {
+            push_sig(out, "AES", "Symmetric", "AES T-Table Te0 (BE)", off, 32);
+        }
+        for off in find_bytes(data, &[0xa5, 0x63, 0x63, 0xc6, 0x84, 0x7c, 0x7c, 0xf8], 4) {
+            push_sig(out, "AES", "Symmetric", "AES T-Table Te0 (LE)", off, 32);
+        }
     }
 
     if is_on(KeyAlgoKind::ChaCha20) {
-        for off in find_bytes(data, b"expand 32-byte k", 6) {
+        for off in find_bytes(data, b"expand 32-byte k", 16) {
+            // If this is a live 64-byte ChaCha20 state matrix, +0x10..+0x2f is the 32-byte key
+            // and +0x34..+0x3f is the 12-byte nonce.
+            if off + 64 <= data.len() {
+                let key_bytes = &data[off + 16..off + 48];
+                let ctr_bytes = &data[off + 48..off + 52];
+                let nonce_bytes = &data[off + 52..off + 64];
+                let nonzero = key_bytes.iter().filter(|&&b| b != 0).count();
+                if nonzero >= 16 {
+                    let key_hex = hex_slice(key_bytes, 32);
+                    let nonce_hex = hex_slice(nonce_bytes, 12);
+                    let ctr_hex = hex_slice(ctr_bytes, 4);
+                    out.push(DynamicKeyFinding {
+                        algo: "ChaCha20 Key (State)".into(),
+                        category: "Dynamic Key".into(),
+                        kind: "Extracted 32B Key + Nonce".into(),
+                        source: format!("{} @ 0x{:x}", label, off),
+                        value: format!("key={} ctr={} nonce={}", key_hex, ctr_hex, nonce_hex),
+                        key_hex: Some(key_hex),
+                    });
+                    continue;
+                }
+            }
             push_sig(out, "ChaCha20/Salsa20", "Symmetric", "Magic Constant (32-byte key)", off, 16);
         }
     }
@@ -290,6 +327,13 @@ fn scan_bytes_for_keys(
         }
         for off in find_bytes(data, &[0x6a, 0x09, 0xe6, 0x67, 0xbb, 0x67, 0xae, 0x85], 4) {
             push_sig(out, "SHA-256", "Hash / KDF", "IV Constant (BE)", off, 32);
+        }
+        // SHA-256 round constants K[0..3] (LE and BE)
+        for off in find_bytes(data, &[0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71, 0xcf, 0xfb, 0xc0, 0xb5, 0xa5, 0xdb, 0xb5, 0xe9], 4) {
+            push_sig(out, "SHA-256", "Hash / KDF", "Round Constants K (LE)", off, 32);
+        }
+        for off in find_bytes(data, &[0x42, 0x8a, 0x2f, 0x98, 0x71, 0x37, 0x44, 0x91, 0xb5, 0xc0, 0xfb, 0xcf, 0xe9, 0xb5, 0xdb, 0xa5], 4) {
+            push_sig(out, "SHA-256", "Hash / KDF", "Round Constants K (BE)", off, 32);
         }
         // SHA-512 IV (BE)
         for off in find_bytes(data, &[0x6a, 0x09, 0xe6, 0x67, 0xf3, 0xbc, 0xc9, 0x08], 4) {
@@ -359,6 +403,119 @@ fn scan_bytes_for_keys(
     }
 }
 
+fn scan_live_process_memory(
+    exe_path: &str,
+    selected: &[bool; KEY_ALGO_COUNT],
+    out: &mut Vec<DynamicKeyFinding>,
+    progress: &std::sync::atomic::AtomicU32,
+    stage: &std::sync::Mutex<String>,
+    base_pct: u32,
+    span_pct: u32,
+) -> usize {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::Ordering;
+
+    let target_name = PathBuf::from(exe_path.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if target_name.is_empty() {
+        return 0;
+    }
+
+    // Find running Wine PIDs matching the target executable name
+    let mut pids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let cmdline_path = entry.path().join("cmdline");
+            if let Ok(raw) = std::fs::read(&cmdline_path) {
+                let s = String::from_utf8_lossy(&raw).to_lowercase();
+                if s.contains(&target_name) && !s.contains("bwrap") && !s.contains("konsole") && !s.contains("cmon") {
+                    pids.push(fname);
+                }
+            }
+        }
+    }
+
+    let mut scanned_bytes = 0usize;
+    let max_total = 128 * 1024 * 1024usize;
+    let max_region = 16 * 1024 * 1024usize;
+
+    for pid in pids {
+        if scanned_bytes >= max_total {
+            break;
+        }
+        let maps_path = format!("/proc/{}/maps", pid);
+        let mem_path = format!("/proc/{}/mem", pid);
+        let Ok(maps) = std::fs::read_to_string(&maps_path) else {
+            continue;
+        };
+        let Ok(mut mem) = std::fs::File::open(&mem_path) else {
+            continue;
+        };
+
+        for line in maps.lines() {
+            if scanned_bytes >= max_total {
+                break;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else { continue };
+            let Some(perms) = parts.next() else { continue };
+            if !perms.starts_with('r') {
+                continue;
+            }
+            let _off = parts.next();
+            let _dev = parts.next();
+            let _inode = parts.next();
+            let pathname = parts.next().unwrap_or("");
+            // Skip Linux system libs, GPU mappings, Wine/Proton DLLs so we focus on target's unpacked memory
+            if pathname.starts_with("/usr/")
+                || pathname.starts_with("/lib")
+                || pathname.starts_with("/dev/")
+                || pathname.starts_with("[v")
+                || pathname.contains("/lib/wine/")
+                || pathname.contains("/proton/")
+                || pathname.ends_with(".so")
+                || pathname.contains(".so.")
+            {
+                continue;
+            }
+            let Some((start_s, end_s)) = range.split_once('-') else { continue };
+            let Ok(start) = u64::from_str_radix(start_s, 16) else { continue };
+            let Ok(end) = u64::from_str_radix(end_s, 16) else { continue };
+            if end <= start {
+                continue;
+            }
+            let len = ((end - start) as usize).min(max_region).min(max_total - scanned_bytes);
+            if len < 64 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            if mem.seek(SeekFrom::Start(start)).is_ok() && mem.read_exact(&mut buf).is_ok() {
+                let tag = format!("live pid={} 0x{:x}", pid, start);
+                scan_bytes_for_keys(&buf, &tag, selected, out);
+                scanned_bytes += len;
+                let frac = (scanned_bytes as f32 / max_total as f32).min(1.0);
+                let pct = base_pct + (frac * span_pct as f32) as u32;
+                progress.store(pct.min(99), Ordering::Relaxed);
+                if let Ok(mut s) = stage.lock() {
+                    *s = format!(
+                        "Live memory pid={} · {:.1} MB scanned · {} found",
+                        pid,
+                        scanned_bytes as f64 / (1024.0 * 1024.0),
+                        out.len()
+                    );
+                }
+            }
+        }
+    }
+    scanned_bytes
+}
+
 fn run_dynamic_key_scan(
     calls: Vec<Arc<PairedCall>>,
     exe_path: String,
@@ -367,12 +524,24 @@ fn run_dynamic_key_scan(
     scan_trace: bool,
     scan_exe: bool,
     scan_mem: bool,
+    scan_live_mem: bool,
+    progress: Arc<std::sync::atomic::AtomicU32>,
+    stage: Arc<std::sync::Mutex<String>>,
 ) -> Vec<DynamicKeyFinding> {
+    use std::sync::atomic::Ordering;
+    let set_stage = |pct: u32, msg: String| {
+        progress.store(pct.min(100), Ordering::Relaxed);
+        if let Ok(mut s) = stage.lock() {
+            *s = msg;
+        }
+    };
+
     let mut out = Vec::new();
     let is_on = |k: KeyAlgoKind| selected[k.index()];
 
     // 1. Scan API trace calls, string args, and buffers
     if scan_trace {
+        set_stage(5, format!("Scanning API trace ({} calls)...", calls.len()));
     for c in &calls {
         let fn_l = c.func.to_lowercase();
         let dll_l = c.dll.to_lowercase();
@@ -481,6 +650,7 @@ fn run_dynamic_key_scan(
 
     // 2. Scan target .exe file bytes (capped at 64 MB)
     if scan_exe && !exe_path.trim().is_empty() {
+        set_stage(25, format!("Scanning target .exe ({} found)...", out.len()));
         let p = PathBuf::from(exe_path.trim());
         if p.is_file() {
             if let Ok(meta) = p.metadata() {
@@ -499,6 +669,7 @@ fn run_dynamic_key_scan(
 
     // 3. Scan [MEMDUMP] snapshots from the current trace run
     if scan_mem {
+        set_stage(50, format!("Scanning [MEMDUMP] snapshots ({} found)...", out.len()));
     if let Some(parent) = PathBuf::from(trace_path.trim()).parent() {
         let snap_dir = parent.join("snapshots");
         if let Ok(entries) = std::fs::read_dir(&snap_dir) {
@@ -520,6 +691,14 @@ fn run_dynamic_key_scan(
     }
     }
 
+    // 4. Scan live unpacked process memory (/proc/<pid>/mem) while target is running
+    if scan_live_mem && !exe_path.trim().is_empty() {
+        set_stage(70, format!("Scanning live process memory ({} found)...", out.len()));
+        let _ = scan_live_process_memory(&exe_path, &selected, &mut out, &progress, &stage, 70, 28);
+    }
+
+    set_stage(99, format!("Sorting & deduplicating {} findings...", out.len()));
+
     // Deduplicate identical (algo, source, value) tuples, sort real keys first, and cap list
     let mut seen = HashSet::new();
     out.retain(|f| seen.insert((f.algo.clone(), f.source.clone(), f.value.clone())));
@@ -535,6 +714,7 @@ fn run_dynamic_key_scan(
         }
     });
     out.truncate(1000);
+    set_stage(100, format!("Done ({} findings)", out.len()));
     out
 }
 
@@ -556,7 +736,7 @@ impl CMonApp {
             ui.separator();
             let scanning = self.dk_job.is_some();
             let any_selected = self.dk_selected.iter().any(|&b| b);
-            let any_source = self.dk_scan_trace || self.dk_scan_exe || self.dk_scan_mem;
+            let any_source = self.dk_scan_trace || self.dk_scan_exe || self.dk_scan_mem || self.dk_scan_live_mem;
             let scan_btn = egui::Button::new(
                 RichText::new(if scanning { "Scanning..." } else { "🔍 Scan" })
                     .strong()
@@ -575,13 +755,19 @@ impl CMonApp {
                 let st = self.dk_scan_trace;
                 let se = self.dk_scan_exe;
                 let sm = self.dk_scan_mem;
+                let sl = self.dk_scan_live_mem;
                 let mut srcs = Vec::new();
                 if st { srcs.push("trace"); }
                 if se { srcs.push("exe"); }
                 if sm { srcs.push("memdumps"); }
+                if sl { srcs.push("live-mem"); }
                 self.dk_status = format!("Scanning {}...", srcs.join(" + "));
+                let prog = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                let stg = Arc::new(std::sync::Mutex::new("Starting scan...".to_string()));
+                self.dk_progress = prog.clone();
+                self.dk_stage = stg.clone();
                 self.dk_job = Some(thread::spawn(move || {
-                    run_dynamic_key_scan(calls, exe, trace, sel, st, se, sm)
+                    run_dynamic_key_scan(calls, exe, trace, sel, st, se, sm, sl, prog, stg)
                 }));
             }
             if ui.small_button("Select All").clicked() {
@@ -589,6 +775,31 @@ impl CMonApp {
             }
             if ui.small_button("Clear").clicked() {
                 self.dk_selected = [false; KEY_ALGO_COUNT];
+            }
+            if ui
+                .button("Dump Target")
+                .on_hover_text("Dump the running target .exe/.dll from /proc/<pid>/mem with section & IAT fixes")
+                .clicked()
+            {
+                let snap_dir = PathBuf::from(self.trace_path.trim())
+                    .parent()
+                    .map(|p| p.join("snapshots"))
+                    .unwrap_or_else(|| crate::runner::cmon_cache_dir().join("snapshots"));
+                match crate::runner::dump_live_target_image(
+                    &self.exe_path,
+                    &snap_dir,
+                    self.clean_mem_dll,
+                ) {
+                    Ok((_path, report)) => {
+                        self.dk_status = "Target image dumped!".into();
+                        self.log_console(format!("[memdump] {}", report));
+                        self.refresh_dropped_files();
+                    }
+                    Err(e) => {
+                        self.dk_status = format!("Dump failed: {}", e);
+                        self.log_console(format!("[memdump] Error: {}", e));
+                    }
+                }
             }
             if !self.dk_findings.is_empty() {
                 if ui.small_button("Copy All").clicked() {
@@ -616,12 +827,30 @@ impl CMonApp {
             ui.label(RichText::new(&self.dk_status).small().monospace().color(COL_DIM));
         });
 
+        if self.dk_job.is_some() {
+            let pct = self.dk_progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
+            let stage_txt = self
+                .dk_stage
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| "Scanning...".into());
+            ui.add_space(4.0);
+            ui.add(
+                egui::ProgressBar::new(pct)
+                    .show_percentage()
+                    .animate(true)
+                    .text(stage_txt),
+            );
+        }
+
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Scan source:").small().strong().color(COL_CALLER));
             ui.checkbox(&mut self.dk_scan_trace, "API Trace");
             ui.checkbox(&mut self.dk_scan_exe, "Target .exe");
             ui.checkbox(&mut self.dk_scan_mem, "Memory Dumps ([MEMDUMP])");
+            ui.checkbox(&mut self.dk_scan_live_mem, "Live Process Memory")
+                .on_hover_text("Reads unpacked pages directly from /proc/<pid>/mem while the target is running");
         });
         ui.add_space(2.0);
         ui.group(|ui| {

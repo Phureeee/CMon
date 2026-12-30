@@ -1,7 +1,9 @@
 mod cert;
+mod memdump;
 mod prefix;
 
 pub use cert::fetch_real_cert;
+pub use memdump::{dump_live_target_image, export_ida_script};
 use prefix::{
     copy_dlls, install_powershell_shim, install_windows_fonts, is_console_subsystem,
     link_icu_dlls, seed_default_pfx,
@@ -54,6 +56,7 @@ pub struct RunConfig {
     pub mock_certs: Vec<(String, PathBuf)>,
     pub mock_cert_sync: bool,
     pub hide_wine_exports: bool,
+    pub launch_via_explorer: bool,
 }
 
 impl Default for RunConfig {
@@ -107,6 +110,7 @@ impl Default for RunConfig {
             mock_certs: Vec::new(),
             mock_cert_sync: false,
             hide_wine_exports: true,
+            launch_via_explorer: false,
         }
     }
 }
@@ -695,22 +699,20 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
             for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
                 args.extend(["--setenv".into(), k.into(), p.into()]);
             }
-            if cfg.mitm_ca_cert.is_none() {
-                if let Some(so) = find_overlay_file("cmon_proxify.so") {
-                    args.extend([
-                        "--ro-bind".into(),
-                        so.display().to_string(),
-                        "/cmon_proxify.so".into(),
-                        "--setenv".into(),
-                        "LD_PRELOAD".into(),
-                        "/cmon_proxify.so".into(),
-                        "--setenv".into(),
-                        "CMON_FULL_PROXY".into(),
-                        p.into(),
-                    ]);
-                } else {
-                    args.extend(["--setenv".into(), "CMON_PROXY".into(), p.into()]);
-                }
+            if let Some(so) = find_overlay_file("cmon_proxify.so") {
+                args.extend([
+                    "--ro-bind".into(),
+                    so.display().to_string(),
+                    "/cmon_proxify.so".into(),
+                    "--setenv".into(),
+                    "LD_PRELOAD".into(),
+                    "/cmon_proxify.so".into(),
+                    "--setenv".into(),
+                    "CMON_FULL_PROXY".into(),
+                    p.into(),
+                ]);
+            } else {
+                args.extend(["--setenv".into(), "CMON_PROXY".into(), p.into()]);
             }
         }
     }
@@ -1059,13 +1061,28 @@ pub fn prepare_bwrap_command(cfg: &RunConfig) -> Result<PreparedRun, String> {
         }
         sh.push_str("sleep 0.8\n");
         let safe_exe = exe_name.replace('\'', "'\\''");
-        if open_console && term_bin.is_none() {
-            sh.push_str(&format!(
-                "exec /proton/bin/wine wineconsole 'Z:\\target\\{}' \"$@\"\n",
+        let wine_cmd = if open_console && term_bin.is_none() {
+            format!(
+                "/proton/bin/wine wineconsole 'Z:\\target\\{}' \"$@\"",
                 safe_exe
+            )
+        } else if cfg.launch_via_explorer && cfg.show_display && !open_console {
+            format!(
+                "/proton/bin/wine 'C:\\windows\\explorer.exe' '/desktop=CMon,1280x720' 'Z:\\target\\{}' \"$@\"",
+                safe_exe
+            )
+        } else {
+            format!("/proton/bin/wine '/target/{}' \"$@\"", safe_exe)
+        };
+        if cfg.trace_all {
+            // Keep the bwrap --unshare-pid namespace alive if the target self-updates/relaunches
+            // a child process and exits (otherwise PID 1 exiting kills the whole sandbox).
+            sh.push_str(&format!(
+                "{}\nrc=$?\nsleep 0.5\nwhile :; do\n  alive=0\n  for f in /proc/[0-9]*/cmdline; do\n    [ \"$f\" = \"/proc/$$/cmdline\" ] && continue\n    case \"$(tr '\\0' ' ' < \"$f\" 2>/dev/null)\" in\n      *'/target/'*|*'Z:\\target\\'*|*'z:\\target\\'*) alive=1; break ;;\n    esac\n  done\n  [ \"$alive\" = 1 ] || break\n  sleep 0.5\ndone\nexit $rc\n",
+                wine_cmd
             ));
         } else {
-            sh.push_str(&format!("exec /proton/bin/wine '/target/{}' \"$@\"\n", safe_exe));
+            sh.push_str(&format!("exec {}\n", wine_cmd));
         }
 
         let mut full_args = args;

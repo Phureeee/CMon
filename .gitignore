@@ -1,5 +1,7 @@
 /target/
 /proton-wine-build/
+/snapshots/
+/.claude/
 /tests/*.exe
 *.jsonl
 !tests/*.jsonl

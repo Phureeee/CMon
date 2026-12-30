@@ -243,6 +243,31 @@ impl CMonApp {
                 self.lab_key = hx;
                 self.lab_key_fmt = InputFmt::Hex;
             }
+            if let Some((_, rest)) = val.split_once("nonce=") {
+                let nonce: String = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .collect();
+                let ctr: String = val
+                    .split_once("ctr=")
+                    .map(|(_, r)| {
+                        r.split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| c.is_ascii_hexdigit())
+                            .collect()
+                    })
+                    .unwrap_or_else(|| "00000000".into());
+                if nonce.len() == 24 {
+                    // OpenSSL -chacha20 expects 16-byte IV = [4B LE counter][12B nonce]
+                    self.lab_iv = format!("{}{}", if ctr.len() == 8 { ctr } else { "00000000".into() }, nonce);
+                    self.lab_iv_fmt = InputFmt::Hex;
+                }
+            }
         } else if algo_l.contains("3des") || algo_l.contains("des") {
             self.lab_mode = LabMode::Decrypt;
             self.lab_cipher_idx = 14; // DES-EDE3-CBC

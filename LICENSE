@@ -1,0 +1,30 @@
+CMon Non-Commercial License
+Copyright (c) 2026 Phureeee
+
+Permission is granted to anyone to obtain, inspect, compile, modify, and run
+this software and its documentation for personal, educational, security
+research, and other non-commercial purposes, subject to the following
+conditions:
+
+1. No Commercial Use or Resale
+   You may NOT sell, resell, license for a fee, bundle into a paid product or
+   paid service, or otherwise use this software (or derivative works based on
+   it) for commercial gain without prior written permission from the copyright
+   holder.
+
+2. Attribution
+   Any redistribution of the source code or compiled binaries must retain this
+   copyright notice and license file.
+
+3. No Warranty
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+   OR OTHER DEALINGS IN THE SOFTWARE.
+
+4. Third-Party / Upstream Wine Patches
+   Patches in `patches/` and modifications against Valve Wine (`proton-wine-src`)
+   remain licensed under the GNU Lesser General Public License v2.1 or later
+   (LGPL-2.1-or-later), matching upstream Wine.

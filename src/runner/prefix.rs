@@ -69,7 +69,12 @@ pub(super) fn seed_default_pfx(proton_dir: &Path, prefix_dir: &Path) {
     if prefix_dir.join("system.reg").is_file() {
         return;
     }
-    let src = proton_dir.join("share/default_pfx");
+    let custom_base = super::cmon_cache_dir().join("base_pfx");
+    let src = if custom_base.join("system.reg").is_file() {
+        custom_base
+    } else {
+        proton_dir.join("share/default_pfx")
+    };
     if !src.is_dir() {
         return;
     }

@@ -1,6 +1,7 @@
 mod dropped;
 mod dynamic_keys;
 mod key_lab;
+mod proc_mod;
 mod runner_ctrl;
 mod settings;
 mod summary_about;
@@ -28,6 +29,7 @@ enum CenterTab {
     DroppedFiles,
     DynamicKeys,
     KeyLab,
+    ProcMod,
     Tools,
     About,
 }
@@ -104,7 +106,10 @@ const ICON_RGBA: &[u8] = include_bytes!("../../assets/cmon-icon.rgba");
 const ICON_SIZE: u32 = 128;
 
 fn log_stderr(tx: &mpsc::SyncSender<RunEvent>, line: &str) -> std::io::Result<()> {
-    if line.contains("wrong ELF class: ELFCLASS64") || line.contains("openvrpaths.vrpath") {
+    if line.contains("wrong ELF class: ELFCLASS64")
+        || line.contains("openvrpaths.vrpath")
+        || line.trim_start().starts_with("{\"ev\":\"")
+    {
         return Ok(());
     }
     let level = if line.starts_with("wineserver: using ") || line.contains(":fixme:") {
@@ -307,6 +312,14 @@ pub struct CMonApp {
     pending_load_exe: Option<PathBuf>,
     show_load_popup: bool,
     hide_wine_exports: bool,
+    launch_via_explorer: bool,
+    proc_mod_reg_search: String,
+    proc_mod_reg_filter: String,
+    proc_mod_cmd_search: String,
+    proc_mod_target_only: bool,
+    proc_mod_shell_only: bool,
+    active_pc_profile: Option<String>,
+    pc_profile_new_name: String,
     fake_vm: bool,
     fake_wine: bool,
 
@@ -377,8 +390,11 @@ pub struct CMonApp {
     dk_scan_trace: bool,
     dk_scan_exe: bool,
     dk_scan_mem: bool,
+    dk_scan_live_mem: bool,
     dk_findings: Vec<dynamic_keys::DynamicKeyFinding>,
     dk_job: Option<thread::JoinHandle<Vec<dynamic_keys::DynamicKeyFinding>>>,
+    dk_progress: Arc<std::sync::atomic::AtomicU32>,
+    dk_stage: Arc<std::sync::Mutex<String>>,
     dk_status: String,
     dk_search: String,
 
@@ -530,6 +546,14 @@ impl CMonApp {
             pending_load_exe: None,
             show_load_popup: false,
             hide_wine_exports: true,
+            launch_via_explorer: false,
+            proc_mod_reg_search: String::new(),
+            proc_mod_reg_filter: "ALL".into(),
+            proc_mod_cmd_search: String::new(),
+            proc_mod_target_only: true,
+            proc_mod_shell_only: false,
+            active_pc_profile: None,
+            pc_profile_new_name: String::new(),
             fake_vm: false,
             fake_wine: false,
             fake_discord: false,
@@ -593,8 +617,11 @@ impl CMonApp {
             dk_scan_trace: true,
             dk_scan_exe: true,
             dk_scan_mem: true,
+            dk_scan_live_mem: true,
             dk_findings: Vec::new(),
             dk_job: None,
+            dk_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            dk_stage: Arc::new(std::sync::Mutex::new(String::new())),
             dk_status: "Ready".into(),
             dk_search: String::new(),
             lab_mode: key_lab::LabMode::Hash,
@@ -708,6 +735,7 @@ impl eframe::App for CMonApp {
                     };
                     ui.selectable_value(&mut self.center_tab, CenterTab::DynamicKeys, dk_label);
                     ui.selectable_value(&mut self.center_tab, CenterTab::KeyLab, "Key Lab");
+                    ui.selectable_value(&mut self.center_tab, CenterTab::ProcMod, "ProcMod");
                     let active_decoys = self.decoy_presets.iter().filter(|(_, on)| *on).count();
                     let tools_label = if active_decoys > 0 {
                         format!("Tools ({} decoys)", active_decoys)
@@ -726,6 +754,7 @@ impl eframe::App for CMonApp {
                     CenterTab::DroppedFiles => self.render_dropped_files_tab(ui),
                     CenterTab::DynamicKeys => self.render_dynamic_keys_tab(ui),
                     CenterTab::KeyLab => self.render_key_lab_tab(ui),
+                    CenterTab::ProcMod => self.render_proc_mod_tab(ui),
                     CenterTab::Tools => self.render_tools_tab(ui),
                     CenterTab::About => self.render_about_tab(ui),
                 }

@@ -34,6 +34,9 @@ impl CMonApp {
             if let Some(b) = v.get("show_load_popup").and_then(|x| x.as_bool()) {
                 self.show_load_popup = b;
             }
+            if let Some(b) = v.get("launch_via_explorer").and_then(|x| x.as_bool()) {
+                self.launch_via_explorer = b;
+            }
             if let Some(b) = v.get("insecure_tls").and_then(|x| x.as_bool()) {
                 self.insecure_tls = b;
             }
@@ -177,6 +180,10 @@ impl CMonApp {
                 let t = s.trim();
                 self.default_reg_profile = if t.is_empty() { None } else { Some(t.to_string()) };
             }
+            if let Some(s) = v.get("active_pc_profile").and_then(|x| x.as_str()) {
+                let t = s.trim();
+                self.active_pc_profile = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
         }
     }
 
@@ -217,6 +224,7 @@ impl CMonApp {
                 "mcp_enabled": self.mcp_enabled,
                 "mcp_port": self.mcp_port,
                 "show_load_popup": self.show_load_popup,
+                "launch_via_explorer": self.launch_via_explorer,
                 "insecure_tls": self.insecure_tls,
                 "mock_cert_enabled": self.mock_cert_enabled,
                 "mock_cert_sync": self.mock_cert_sync,
@@ -244,6 +252,7 @@ impl CMonApp {
                 "screenshot_custom_enabled": self.screenshot_custom_enabled,
                 "screenshot_image_path": self.screenshot_image_path,
                 "default_reg_profile": self.default_reg_profile,
+                "active_pc_profile": self.active_pc_profile,
             });
             let _ = std::fs::write(p, serde_json::to_string_pretty(&obj).unwrap_or_default());
         }

@@ -1,6 +1,3 @@
-CMon Wine changes against ValveSoftware/wine 7f082c6bc0fefc57c20b6081f65046a22ee8441e
-Complete source diff. Apply to the base revision independently of the numbered patches.
-
 diff --git a/dlls/crypt32/cert.c b/dlls/crypt32/cert.c
 index c634511..a0afac4 100644
 --- a/dlls/crypt32/cert.c
@@ -32,7 +29,7 @@ index c634511..a0afac4 100644
      {
          PCCRYPT_OID_INFO info;
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
-index 52b6e70..3d1ddcf 100644
+index 52b6e70..e7c1ffe 100644
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
 @@ -1062,7 +1062,7 @@ static FARPROC find_ordinal_export( HMODULE module, const IMAGE_EXPORT_DIRECTORY
@@ -44,7 +41,7 @@ index 52b6e70..3d1ddcf 100644
      {
          const WCHAR *user = !is_dynamic ? importer->ldr.BaseDllName.Buffer : NULL;
          proc = RELAY_GetProcAddress( module, exports, exp_size, proc, ordinal, user );
-@@ -2147,6 +2147,62 @@ NTSTATUS WINAPI LdrUnlockLoaderLock( ULONG flags, ULONG_PTR magic )
+@@ -2147,6 +2147,85 @@ NTSTATUS WINAPI LdrUnlockLoaderLock( ULONG flags, ULONG_PTR magic )
  /******************************************************************
   *		LdrGetProcedureAddress  (NTDLL.@)
   */
@@ -104,10 +101,33 @@ index 52b6e70..3d1ddcf 100644
 +    return FALSE;
 +}
 +
++static NTSTATUS WINAPI cmon_NtCreateFile_wrapper(
++    HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++    IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes,
++    ULONG sharing, ULONG disposition, ULONG options,
++    void *ea_buffer, ULONG ea_length )
++{
++    /* Wine's server calls file_set_sd() -> fchmod() even on FILE_OPEN, which
++     * returns STATUS_ACCESS_DENIED (EROFS/EPERM) when opening read-only system
++     * files like \SystemRoot\system32\ntdll.dll with a SecurityDescriptor.
++     * Windows ignores SecurityDescriptor for FILE_OPEN on existing files. */
++    if (disposition == FILE_OPEN && attr && attr->SecurityDescriptor)
++    {
++        OBJECT_ATTRIBUTES clean_oa = *attr;
++        clean_oa.SecurityDescriptor = NULL;
++        return NtCreateFile( handle, access, &clean_oa, io, alloc_size,
++                             attributes, sharing, disposition, options,
++                             ea_buffer, ea_length );
++    }
++    return NtCreateFile( handle, access, attr, io, alloc_size,
++                         attributes, sharing, disposition, options,
++                         ea_buffer, ea_length );
++}
++
  NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
                                         ULONG ord, PVOID *address)
  {
-@@ -2159,6 +2215,10 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
+@@ -2159,6 +2238,17 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
  
      /* check if the module itself is invalid to return the proper error */
      if (!(wm = get_modref( module ))) ret = STATUS_DLL_NOT_FOUND;
@@ -115,10 +135,59 @@ index 52b6e70..3d1ddcf 100644
 +    {
 +        ret = STATUS_PROCEDURE_NOT_FOUND;
 +    }
++    else if (name && name->Buffer && wm->ldr.BaseDllName.Buffer &&
++             !wcsicmp( wm->ldr.BaseDllName.Buffer, L"ntdll.dll" ) &&
++             (!strcmp( name->Buffer, "NtCreateFile" ) || !strcmp( name->Buffer, "ZwCreateFile" )))
++    {
++        *address = cmon_NtCreateFile_wrapper;
++        ret = STATUS_SUCCESS;
++    }
      else if ((exports = RtlImageDirectoryEntryToData( module, TRUE,
                                                        IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size )))
      {
-@@ -2454,7 +2514,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
+@@ -2190,9 +2280,31 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
+ static void set_security_cookie( ULONG_PTR *cookie )
+ {
+     static ULONG seed;
++    void *page_base = cookie;
++    SIZE_T page_size = sizeof(*cookie);
++    ULONG old_prot = 0;
++    BOOL unprotected = FALSE;
++    NTSTATUS status;
+ 
+     TRACE( "initializing security cookie %p\n", cookie );
+ 
++    if (*cookie != DEFAULT_SECURITY_COOKIE_16 &&
++        *cookie != DEFAULT_SECURITY_COOKIE_32
++#ifdef DEFAULT_SECURITY_COOKIE_64
++        && *cookie != DEFAULT_SECURITY_COOKIE_64
++#endif
++        )
++        return;
++
++    status = NtProtectVirtualMemory( NtCurrentProcess(), &page_base, &page_size,
++                                     PAGE_EXECUTE_READWRITE, &old_prot );
++    if (status)
++    {
++        WARN( "failed to unprotect security cookie %p: %08lx\n", cookie, status );
++        return;
++    }
++    unprotected = TRUE;
++
+     if (!seed) seed = NtGetTickCount() ^ GetCurrentProcessId();
+     for (;;)
+     {
+@@ -2211,6 +2323,9 @@ static void set_security_cookie( ULONG_PTR *cookie )
+         else
+             break;
+     }
++
++    if (unprotected)
++        NtProtectVirtualMemory( NtCurrentProcess(), &page_base, &page_size, old_prot, &old_prot );
+ }
+ 
+ 
+@@ -2454,7 +2569,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
  
      if (is_builtin)
      {
@@ -127,7 +196,7 @@ index 52b6e70..3d1ddcf 100644
      }
      else
      {
-@@ -2490,7 +2550,7 @@ static void build_ntdll_module(void)
+@@ -2490,7 +2605,7 @@ static void build_ntdll_module(void)
      assert( wm );
      wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
      node_ntdll = wm->ldr.DdagNode;
@@ -136,42 +205,84 @@ index 52b6e70..3d1ddcf 100644
      TRACE_(loaddll)( "Loaded %s at %p: builtin\n", debugstr_w(wm->ldr.FullDllName.Buffer), module);
  }
  
+@@ -4114,6 +4229,9 @@ void WINAPI LdrShutdownProcess(void)
+ 
+     TRACE("()\n");
+ 
++    /* give the CMon trace writer a last chance to flush before teardown */
++    if (cmon_is_enabled()) cmon_shutdown();
++
+     process_detaching = TRUE;
+     if (!detaching)
+         RtlProcessFlsData( NtCurrentTeb()->FlsSlots, 1 );
 diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
-index a0a6f1b..5f2b7c3 100644
+index a0a6f1b..1f8688d 100644
 --- a/dlls/ntdll/ntdll_misc.h
 +++ b/dlls/ntdll/ntdll_misc.h
-@@ -101,6 +101,7 @@ extern FARPROC SNOOP_GetProcAddress( HMODULE hmod, const IMAGE_EXPORT_DIRECTORY
+@@ -101,6 +101,8 @@ extern FARPROC SNOOP_GetProcAddress( HMODULE hmod, const IMAGE_EXPORT_DIRECTORY
                                       FARPROC origfun, DWORD ordinal, const WCHAR *user );
  extern void RELAY_SetupDLL( HMODULE hmod );
  extern void SNOOP_SetupDLL( HMODULE hmod );
 +extern BOOL cmon_is_enabled(void);
++extern void cmon_shutdown(void);
  extern const WCHAR windows_dir[];
  
  extern void (FASTCALL *pBaseThreadInitThunk)(DWORD,LPTHREAD_START_ROUTINE,void *);
 diff --git a/dlls/ntdll/relay.c b/dlls/ntdll/relay.c
-index b24837e..6c33b00 100644
+index b24837e..11eb125 100644
 --- a/dlls/ntdll/relay.c
 +++ b/dlls/ntdll/relay.c
-@@ -82,6 +82,836 @@ static const WCHAR **debug_from_snoop_includelist;
+@@ -82,472 +82,1818 @@ static const WCHAR **debug_from_snoop_includelist;
  
  static RTL_RUN_ONCE init_once = RTL_RUN_ONCE_INIT;
  
-+/***********************************************************************
+-/* compare an ASCII and a Unicode string without depending on the current codepage */
+-static inline int strcmpAW( const char *strA, const WCHAR *strW )
+-{
+-    while (*strA && ((unsigned char)*strA == *strW)) { strA++; strW++; }
+-    return (unsigned char)*strA - *strW;
+-}
+-
+ /***********************************************************************
+- *           build_list
+- *
+- * Build a function list from a ';'-separated string.
 + *           CMon structured JSONL relay tracer
-+ */
+  */
+-static const WCHAR **build_list( const WCHAR *buffer )
 +static LONG cmon_init_state = 0; /* 0=uninit, 1=initing, 2=disabled, 3=enabled */
 +static HANDLE cmon_log_handle = NULL;
 +static LONG cmon_write_lock = 0;
++/* Serialises whole-line writes. The writer never gives up: a dropped write would
++ * shift the file position for every later thread and splice two lines together. */
++static RTL_CRITICAL_SECTION cmon_write_cs;
++static BOOL cmon_write_cs_init = FALSE;
 +static LONG cmon_next_id = 0;
 +static int cmon_max_str = 2048;
++/* Cap inline buffer capture. The JSON line is assembled in a 16 KiB buffer, and
++ * hex output doubles every byte, so 4096 keeps the line well inside it. */
 +static int cmon_max_buf = 4096;
 +static BOOL cmon_include_ntdll = FALSE;
 +static BOOL cmon_protect_sys_procs = FALSE;
 +static BOOL cmon_exclude_noisy = FALSE;
 +static BOOL cmon_fake_debugger = FALSE;
 +static BOOL cmon_block_screenshot = FALSE;
++static WCHAR cmon_screen_img_path[512];
++static BOOL cmon_screen_img_tried = FALSE;
++static ULONG cmon_screen_w = 0;
++static ULONG cmon_screen_h = 0;
++static BYTE *cmon_screen_px = NULL;
++static BOOL (WINAPI *cmon_pStretchDIBits)( HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD ) = NULL;
++static BOOL (WINAPI *cmon_pPatBlt)( HDC, int, int, int, int, DWORD ) = NULL;
++static BOOL cmon_gdi_resolved = FALSE;
 +static BOOL cmon_hide_wine_reg = FALSE;
 +static BOOL cmon_backup_writes = FALSE;
++static BOOL cmon_dump_mem_dll = FALSE;
++static BOOL cmon_clean_mem_dll = FALSE;
++static BOOL cmon_has_vol_serial = FALSE;
++static DWORD cmon_vol_serial = 0;
++static BOOL cmon_has_mac = FALSE;
++static BYTE cmon_mac[6];
 +static LONG cmon_snap_seq = 0;
 +static WCHAR cmon_filter_buf[512];
 +static WCHAR cmon_exclude_buf[512];
@@ -181,11 +292,32 @@ index b24837e..6c33b00 100644
 +#define CMON_MAX_THREADS 128
 +#define CMON_MAX_DEPTH   64
 +struct cmon_buf_watch
-+{
+ {
+-    int count = 1;
+-    const WCHAR *p = buffer;
+-    const WCHAR **ret;
 +    const void *ptr;
 +    const DWORD *len_ptr; /* non-NULL for ReadFile/WinHttpReadData */
 +    DWORD max_len;
 +    int kind; /* 0=none, 1=out_len_ptr, 2=out_ret_len */
++};
++/* Per-call context recorded at entry and read back at exit. Stored at the same
++ * depth index in both paths, so it is never confused with a neighbouring call. */
++struct cmon_call_info
++{
++    void  *qvm_buf;
++    SIZE_T qvm_len;
++    ULONG  qvm_class;
++    void  *err_ptr;
++};
++/* Per-call context recorded at entry and read back at exit. Stored at the same
++ * depth index in both paths, so it is never confused with a neighbouring call. */
++struct cmon_call_info
++{
++    void  *qvm_buf;
++    SIZE_T qvm_len;
++    ULONG  qvm_class;
++    void  *err_ptr;
 +};
 +struct cmon_tls_slot
 +{
@@ -194,9 +326,12 @@ index b24837e..6c33b00 100644
 +    int depth;
 +    LONG call_ids[CMON_MAX_DEPTH];
 +    struct cmon_buf_watch watch[CMON_MAX_DEPTH];
++    /* observational context captured at entry, reported at exit */
++    struct cmon_call_info info[CMON_MAX_DEPTH];
 +};
 +static struct cmon_tls_slot cmon_tls[CMON_MAX_THREADS];
-+
+ 
+-    while ((p = wcschr( p, ';' )))
 +static struct cmon_tls_slot *cmon_get_slot(void)
 +{
 +    LONG tid = HandleToLong( NtCurrentTeb()->ClientId.UniqueThread );
@@ -204,13 +339,18 @@ index b24837e..6c33b00 100644
 +    unsigned int i;
 +
 +    for (i = 0; i < CMON_MAX_THREADS; i++)
-+    {
+     {
+-        count++;
+-        p++;
 +        unsigned int s = (idx + i) % CMON_MAX_THREADS;
 +        LONG cur = cmon_tls[s].tid;
 +        if (cur == tid) return &cmon_tls[s];
 +        if (cur == 0 && InterlockedCompareExchange( &cmon_tls[s].tid, tid, 0 ) == 0)
 +            return &cmon_tls[s];
-+    }
+     }
+-    /* allocate count+1 pointers, plus the space for a copy of the string */
+-    if ((ret = RtlAllocateHeap( GetProcessHeap(), 0,
+-                                (count+1) * sizeof(WCHAR*) + (wcslen(buffer)+1) * sizeof(WCHAR) )))
 +    return NULL;
 +}
 +
@@ -218,14 +358,19 @@ index b24837e..6c33b00 100644
 +{
 +    int i;
 +    for (i = 0; i < max_spins; i++)
-+    {
+     {
+-        WCHAR *str = (WCHAR *)(ret + count + 1);
+-        WCHAR *q = str;
 +        if (InterlockedCompareExchange( lock, 1, 0 ) == 0)
 +            return TRUE;
 +        YieldProcessor();
 +    }
 +    return FALSE;
 +}
-+
+ 
+-        wcscpy( str, buffer );
+-        count = 0;
+-        for (;;)
 +static void cmon_spin_unlock( volatile LONG *lock )
 +{
 +    InterlockedExchange( lock, 0 );
@@ -254,7 +399,10 @@ index b24837e..6c33b00 100644
 +        ULONG i, count = d->cBuffers;
 +        if (count > 16) count = 16;
 +        if (d->pBuffers)
-+        {
+         {
+-            ret[count++] = q;
+-            if (!(q = wcschr( q, ';' ))) break;
+-            *q++ = 0;
 +            for (i = 0; i < count; i++)
 +            {
 +                /* SECBUFFER_DATA == 1 */
@@ -268,8 +416,10 @@ index b24837e..6c33b00 100644
 +                    break;
 +                }
 +            }
-+        }
-+    }
+         }
+-        ret[count++] = NULL;
+     }
+-    return ret;
 +    __EXCEPT_ALL
 +    {
 +        *out_ptr = NULL;
@@ -278,39 +428,88 @@ index b24837e..6c33b00 100644
 +    }
 +    __ENDTRY
 +    return found;
-+}
-+
+ }
+ 
+-/***********************************************************************
+- *           load_list_value
+- *
+- * Load a function list from a registry value.
+- */
+-static const WCHAR **load_list( HKEY hkey, const WCHAR *value )
 +static BOOL cmon_env_get( const WCHAR *name, WCHAR *out, ULONG out_chars )
-+{
+ {
+-    char initial_buffer[4096];
+-    char *buffer = initial_buffer;
+-    DWORD count;
 +    UNICODE_STRING uname, uval;
-+    NTSTATUS status;
-+
+     NTSTATUS status;
+-    UNICODE_STRING name;
+-    const WCHAR **list = NULL;
+ 
+-    RtlInitUnicodeString( &name, value );
+-    status = NtQueryValueKey( hkey, &name, KeyValuePartialInformation, buffer, sizeof(initial_buffer), &count );
+-    if (status == STATUS_BUFFER_OVERFLOW)
+-    {
+-        buffer = RtlAllocateHeap( GetProcessHeap(), 0, count );
+-        status = NtQueryValueKey( hkey, &name, KeyValuePartialInformation, buffer, count, &count );
+-    }
+-    if (status == STATUS_SUCCESS)
 +    RtlInitUnicodeString( &uname, name );
 +    uval.Buffer = out;
 +    uval.Length = 0;
 +    uval.MaximumLength = (USHORT)((out_chars - 1) * sizeof(WCHAR));
 +    status = RtlQueryEnvironmentVariable_U( NULL, &uname, &uval );
 +    if (status == STATUS_SUCCESS && uval.Length > 0)
-+    {
+     {
+-        WCHAR *str = (WCHAR *)((KEY_VALUE_PARTIAL_INFORMATION *)buffer)->Data;
+-        list = build_list( str );
+-        if (list) TRACE( "%s = %s\n", debugstr_w(value), debugstr_w(str) );
 +        out[uval.Length / sizeof(WCHAR)] = 0;
 +        return TRUE;
-+    }
+     }
+-
+-    if (buffer != initial_buffer) RtlFreeHeap( GetProcessHeap(), 0, buffer );
+-    return list;
 +    out[0] = 0;
 +    return FALSE;
-+}
-+
+ }
+ 
+-/***********************************************************************
+- *           init_debug_lists
+- *
+- * Build the relay include/exclude function lists.
+- */
+-static DWORD WINAPI init_debug_lists( RTL_RUN_ONCE *once, void *param, void **context )
 +static BOOL cmon_matches_target( const WCHAR *target_list )
-+{
+ {
+-    OBJECT_ATTRIBUTES attr;
+-    UNICODE_STRING name = RTL_CONSTANT_STRING( L"Software\\Wine\\Debug" );
+-    HANDLE root, hkey;
+-
+-    RtlOpenCurrentUser( KEY_ALL_ACCESS, &root );
+-    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, root, NULL );
 +    UNICODE_STRING *img;
 +    const WCHAR *base, *p;
 +    USHORT chars, i;
-+
+ 
+-    /* @@ Wine registry key: HKCU\Software\Wine\Debug */
+-    if (NtOpenKey( &hkey, KEY_ALL_ACCESS, &attr )) hkey = 0;
+-    NtClose( root );
+-    if (!hkey) return TRUE;
 +    if (!NtCurrentTeb()->Peb || !NtCurrentTeb()->Peb->ProcessParameters)
 +        return FALSE;
 +    img = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
 +    if (!img->Buffer || !img->Length)
 +        return FALSE;
-+
+ 
+-    debug_relay_includelist = load_list( hkey, L"RelayInclude" );
+-    debug_relay_excludelist = load_list( hkey, L"RelayExclude" );
+-    debug_snoop_includelist = load_list( hkey, L"SnoopInclude" );
+-    debug_snoop_excludelist = load_list( hkey, L"SnoopExclude" );
+-    debug_from_relay_includelist = load_list( hkey, L"RelayFromInclude" );
+-    debug_from_relay_excludelist = load_list( hkey, L"RelayFromExclude" );
+-    debug_from_snoop_includelist = load_list( hkey, L"SnoopFromInclude" );
+-    debug_from_snoop_excludelist = load_list( hkey, L"SnoopFromExclude" );
 +    chars = img->Length / sizeof(WCHAR);
 +    base = img->Buffer;
 +    for (i = 0; i < chars; i++)
@@ -318,7 +517,9 @@ index b24837e..6c33b00 100644
 +        if (img->Buffer[i] == '\\' || img->Buffer[i] == '/')
 +            base = img->Buffer + i + 1;
 +    }
-+
+ 
+-    NtClose( hkey );
+-    return TRUE;
 +    p = target_list;
 +    while (*p)
 +    {
@@ -337,15 +538,38 @@ index b24837e..6c33b00 100644
 +        if (len == blen && !wcsnicmp( start, base, len )) return TRUE;
 +    }
 +    return FALSE;
-+}
-+
+ }
+ 
+-
+-/***********************************************************************
+- *           check_list
+- *
+- * Check if a given module and function is in the list.
+- */
+-static BOOL check_list( const WCHAR *module, int ordinal, const char *func, const WCHAR *const *list )
 +static BOOL cmon_list_contains( const WCHAR *list, const WCHAR *dllname )
-+{
+ {
+-    char ord_str[10];
 +    const WCHAR *p = list;
 +    size_t dlen = wcslen( dllname );
-+
+ 
+-    sprintf( ord_str, "%d", ordinal );
+-    for(; *list; list++)
 +    while (*p)
-+    {
+     {
+-        const WCHAR *p = wcsrchr( *list, '.' );
+-        if (p && p > *list)  /* check module and function */
+-        {
+-            int len = p - *list;
+-            if (wcsnicmp( module, *list, len - 1 ) || module[len]) continue;
+-            if (p[1] == '*' && !p[2]) return TRUE;
+-            if (!strcmpAW( ord_str, p + 1 )) return TRUE;
+-            if (func && !strcmpAW( func, p + 1 )) return TRUE;
+-        }
+-        else  /* function only */
+-        {
+-            if (func && !strcmpAW( func, *list )) return TRUE;
+-        }
 +        const WCHAR *start, *end;
 +        size_t len;
 +
@@ -358,16 +582,16 @@ index b24837e..6c33b00 100644
 +        if (len > 4 && !wcsnicmp( end - 4, L".dll", 4 )) len -= 4;
 +        if (len == 1 && start[0] == '*') return TRUE;
 +        if (len == dlen && !wcsnicmp( start, dllname, dlen )) return TRUE;
-+    }
-+    return FALSE;
-+}
-+
+     }
+     return FALSE;
+ }
+ 
 +static BOOL cmon_should_trace_dll( const WCHAR *dllname )
 +{
 +    if (!cmon_is_enabled()) return FALSE;
 +    if (cmon_protect_sys_procs && !wcsicmp( dllname, L"kernel32" ))
 +        return TRUE;
-+    if (cmon_block_screenshot && (!wcsicmp( dllname, L"gdi32" ) || !wcsicmp( dllname, L"user32" )))
++    if (cmon_block_screenshot && (!wcsicmp( dllname, L"gdi32" ) || !wcsicmp( dllname, L"user32" ) || !wcsicmp( dllname, L"magnification" )))
 +        return TRUE;
 +    if (cmon_has_filter)
 +        return cmon_list_contains( cmon_filter_buf, dllname );
@@ -377,9 +601,16 @@ index b24837e..6c33b00 100644
 +        return FALSE;
 +    return TRUE;
 +}
-+
+ 
+-/***********************************************************************
+- *           check_relay_include
+- *
+- * Check if a given function must be included in the relay output.
+- */
+-static BOOL check_relay_include( const WCHAR *module, int ordinal, const char *func )
 +static BOOL cmon_should_emit_dll( const char *dllnameA )
-+{
+ {
+-    if (debug_relay_excludelist && check_list( module, ordinal, func, debug_relay_excludelist ))
 +    WCHAR dllnameW[64];
 +    int len = (int)strlen( dllnameA );
 +    if (len >= (int)ARRAY_SIZE( dllnameW )) len = (int)ARRAY_SIZE( dllnameW ) - 1;
@@ -388,56 +619,102 @@ index b24837e..6c33b00 100644
 +    if (cmon_has_filter)
 +        return cmon_list_contains( cmon_filter_buf, dllnameW );
 +    if (cmon_has_exclude && cmon_list_contains( cmon_exclude_buf, dllnameW ))
-+        return FALSE;
+         return FALSE;
+-    if (debug_relay_includelist && !check_list( module, ordinal, func, debug_relay_includelist ))
 +    if (!cmon_include_ntdll && !wcsicmp( dllnameW, L"ntdll" ))
-+        return FALSE;
-+    return TRUE;
-+}
-+
+         return FALSE;
+     return TRUE;
+ }
+ 
+-/***********************************************************************
+- *           check_from_module
+- *
+- * Check if calls from a given module must be included in the relay/snoop output,
+- * given the exclusion and inclusion lists.
+- */
+-static BOOL check_from_module( const WCHAR **includelist, const WCHAR **excludelist, const WCHAR *module )
 +static void cmon_open_log( void )
-+{
+ {
+-    const WCHAR **listitem;
+-    BOOL show;
 +    WCHAR path[512];
 +    UNICODE_STRING nt_path;
 +    OBJECT_ATTRIBUTES attr;
 +    IO_STATUS_BLOCK io;
 +    HANDLE h = NULL;
 +    NTSTATUS status;
-+
+ 
+-    if (!module) return TRUE;
+-    if (!includelist && !excludelist) return TRUE;
+-    if (excludelist)
 +    if (!cmon_env_get( L"CMON_LOG", path, ARRAY_SIZE(path) ))
 +        return;
 +
 +    if (path[0] == '\\')
-+    {
+     {
+-        show = TRUE;
+-        listitem = excludelist;
 +        RtlInitUnicodeString( &nt_path, path );
 +        InitializeObjectAttributes( &attr, &nt_path, OBJ_CASE_INSENSITIVE, NULL, NULL );
 +        status = NtCreateFile( &h, FILE_APPEND_DATA | SYNCHRONIZE, &attr, &io, NULL,
 +                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
 +                               FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
 +                               NULL, 0 );
-+    }
+     }
+-    else
 +    else if (RtlDosPathNameToNtPathName_U( path, &nt_path, NULL, NULL ))
-+    {
+     {
+-        show = FALSE;
+-        listitem = includelist;
 +        InitializeObjectAttributes( &attr, &nt_path, OBJ_CASE_INSENSITIVE, NULL, NULL );
 +        status = NtCreateFile( &h, FILE_APPEND_DATA | SYNCHRONIZE, &attr, &io, NULL,
 +                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
 +                               FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
 +                               NULL, 0 );
 +        RtlFreeUnicodeString( &nt_path );
-+    }
+     }
+-    for(; *listitem; listitem++)
 +    else
-+    {
+     {
+-        int len;
+-
+-        if (!wcsicmp( *listitem, module )) return !show;
+-        len = wcslen( *listitem );
+-        if (!wcsnicmp( *listitem, module, len ) && !wcsicmp( module + len, L".dll" ))
+-            return !show;
 +        status = STATUS_OBJECT_NAME_INVALID;
-+    }
-+
+     }
+-    return show;
+-}
+ 
 +    if (status == STATUS_SUCCESS && h)
 +        cmon_log_handle = h;
 +}
-+
+ 
+-static BOOL is_ret_val( char type )
++/* Initialise the whole-line write lock. Called once from the thread that opens
++ * the log, before the tracer is marked enabled. */
++static void cmon_init_write_lock( void )
+ {
+-    return type >= 'A' && type <= 'Z';
++    if (!cmon_write_cs_init)
++    {
++        RtlInitializeCriticalSection( &cmon_write_cs );
++        cmon_write_cs_init = TRUE;
++    }
+ }
+ 
+-static const char *func_name( struct relay_private_data *data, unsigned int ordinal )
 +BOOL cmon_is_enabled(void)
-+{
+ {
+-    struct relay_entry_point *entry_point = data->entry_points + ordinal;
 +    LONG state = InterlockedCompareExchange( &cmon_init_state, 0, 0 );
 +    if (state >= 2) return (state == 3);
-+
+ 
+-    if (entry_point->name)
+-        return wine_dbg_sprintf( "%s.%s", data->dllname, entry_point->name );
+-    else
+-        return wine_dbg_sprintf( "%s.%u", data->dllname, data->base + ordinal );
 +    if (InterlockedCompareExchange( &cmon_init_state, 1, 0 ) == 0)
 +    {
 +        WCHAR buf[64];
@@ -469,10 +746,59 @@ index b24837e..6c33b00 100644
 +            }
 +            if (cmon_env_get( L"CMON_BLOCK_SCREENSHOT", buf, ARRAY_SIZE(buf) ) && buf[0] == '1')
 +                cmon_block_screenshot = TRUE;
++            cmon_env_get( L"CMON_SCREEN_IMG", cmon_screen_img_path, ARRAY_SIZE(cmon_screen_img_path) );
 +            if (cmon_env_get( L"CMON_HIDE_WINE_REG", buf, ARRAY_SIZE(buf) ) && buf[0] == '1')
 +                cmon_hide_wine_reg = TRUE;
 +            if (cmon_env_get( L"CMON_BACKUP_WRITES", buf, ARRAY_SIZE(buf) ) && buf[0] == '1')
 +                cmon_backup_writes = TRUE;
++            if (cmon_env_get( L"CMON_DUMP_MEM_DLL", buf, ARRAY_SIZE(buf) ) && buf[0] == '1')
++                cmon_dump_mem_dll = TRUE;
++            if (cmon_env_get( L"CMON_CLEAN_MEM_DLL", buf, ARRAY_SIZE(buf) ) && buf[0] == '1')
++                cmon_clean_mem_dll = TRUE;
++            if (cmon_env_get( L"CMON_VOLUME_SERIAL", buf, ARRAY_SIZE(buf) ))
++            {
++                DWORD v = 0;
++                const WCHAR *p = buf;
++                if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
++                while (*p)
++                {
++                    WCHAR ch = *p++;
++                    int d = -1;
++                    if (ch >= '0' && ch <= '9') d = ch - '0';
++                    else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
++                    else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
++                    else break;
++                    v = (v << 4) | (DWORD)d;
++                }
++                if (v != 0)
++                {
++                    cmon_vol_serial = v;
++                    cmon_has_vol_serial = TRUE;
++                }
++            }
++            if (cmon_env_get( L"CMON_MAC_ADDR", buf, ARRAY_SIZE(buf) ))
++            {
++                int nibs = 0;
++                int bytes[6] = {0};
++                const WCHAR *p = buf;
++                while (*p && nibs < 12)
++                {
++                    WCHAR ch = *p++;
++                    int d = -1;
++                    if (ch >= '0' && ch <= '9') d = ch - '0';
++                    else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
++                    else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
++                    else continue;
++                    bytes[nibs / 2] = (bytes[nibs / 2] << 4) | d;
++                    nibs++;
++                }
++                if (nibs == 12)
++                {
++                    int k;
++                    for (k = 0; k < 6; k++) cmon_mac[k] = (BYTE)bytes[k];
++                    cmon_has_mac = TRUE;
++                }
++            }
 +            if (cmon_env_get( L"CMON_MAX_STR", buf, ARRAY_SIZE(buf) ))
 +            {
 +                int v = 0;
@@ -481,6 +807,7 @@ index b24837e..6c33b00 100644
 +                if (v >= 16 && v <= 4096) cmon_max_str = v;
 +            }
 +            cmon_open_log();
++            cmon_init_write_lock();
 +            InterlockedExchange( &cmon_init_state, 3 );
 +            return TRUE;
 +        }
@@ -491,26 +818,33 @@ index b24837e..6c33b00 100644
 +    while ((state = InterlockedCompareExchange( &cmon_init_state, 0, 0 )) == 1)
 +        YieldProcessor();
 +    return (state == 3);
-+}
-+
+ }
+ 
+-static void trace_string_a( INT_PTR ptr )
 +struct cmon_buf
-+{
+ {
+-    if (!IS_INTARG( ptr )) TRACE( "%08Ix %s", ptr, debugstr_a( (char *)ptr ));
+-    else TRACE( "%08Ix", ptr );
 +    char data[16384];
 +    int  pos;
 +};
 +
 +static void cmon_putc( struct cmon_buf *b, char c )
 +{
-+    if (b->pos < (int)sizeof(b->data) - 2)
++    if (b->pos < (int)sizeof(b->data) - 1)
 +        b->data[b->pos++] = c;
-+}
-+
+ }
+ 
+-static void trace_string_w( INT_PTR ptr )
 +static void cmon_puts( struct cmon_buf *b, const char *s )
-+{
+ {
+-    if (!IS_INTARG( ptr )) TRACE( "%08Ix %s", ptr, debugstr_w( (WCHAR *)ptr ));
+-    else TRACE( "%08Ix", ptr );
 +    while (*s && b->pos < (int)sizeof(b->data) - 2)
 +        b->data[b->pos++] = *s++;
-+}
-+
+ }
+ 
+-#ifdef __i386__
 +static void cmon_put_hex( struct cmon_buf *b, ULONGLONG val )
 +{
 +    static const char hex[] = "0123456789abcdef";
@@ -522,21 +856,34 @@ index b24837e..6c33b00 100644
 +    while (val && i < 16) { tmp[i++] = hex[val & 0xf]; val >>= 4; }
 +    while (i > 0) cmon_putc( b, tmp[--i] );
 +}
-+
+ 
+-/***********************************************************************
+- *           relay_trace_entry
+- */
+-void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
+-                                 const DWORD *stack, unsigned int *nb_args )
 +static void cmon_put_dec_u( struct cmon_buf *b, ULONGLONG val )
-+{
+ {
+-    WORD ordinal = LOWORD(idx);
+-    const char *arg_types = descr->args_string + HIWORD(idx);
+-    struct relay_private_data *data = descr->private;
+-    struct relay_entry_point *entry_point = data->entry_points + ordinal;
+-    unsigned int i, pos;
 +    char tmp[24];
 +    int i = 0;
-+
+ 
+-    TRACE( "\1Call %s(", func_name( data, ordinal ));
 +    if (val == 0) { cmon_putc( b, '0' ); return; }
 +    while (val && i < 20) { tmp[i++] = '0' + (char)(val % 10); val /= 10; }
 +    while (i > 0) cmon_putc( b, tmp[--i] );
 +}
-+
+ 
+-    for (i = pos = 0; !is_ret_val( arg_types[i] ); i++)
 +static void cmon_put_dec_s( struct cmon_buf *b, LONGLONG val )
 +{
 +    if (val < 0)
-+    {
+     {
+-        switch (arg_types[i])
 +        cmon_putc( b, '-' );
 +        cmon_put_dec_u( b, (ULONGLONG)(-(val + 1)) + 1 );
 +    }
@@ -557,14 +904,42 @@ index b24837e..6c33b00 100644
 +    case '\t': cmon_puts( b, "\\t" ); break;
 +    default:
 +        if (c < 0x20 || c >= 0x7f)
-+        {
+         {
+-        case 'j': /* int64 */
+-            TRACE( "%lx%08lx", stack[pos+1], stack[pos] );
+-            pos += 2;
+-            break;
+-        case 'k': /* int128 */
+-            TRACE( "{%08lx,%08lx,%08lx,%08lx}", stack[pos], stack[pos+1], stack[pos+2], stack[pos+3] );
+-            pos += 4;
+-            break;
+-        case 's': /* str */
+-            trace_string_a( stack[pos++] );
+-            break;
+-        case 'w': /* wstr */
+-            trace_string_w( stack[pos++] );
+-            break;
+-        case 'f': /* float */
+-            TRACE( "%g", *(const float *)&stack[pos++] );
+-            break;
+-        case 'd': /* double */
+-            TRACE( "%g", *(const double *)&stack[pos] );
+-            pos += 2;
+-            break;
+-        case 'i': /* long */
+-        default:
+-            TRACE( "%08lx", stack[pos++] );
+-            break;
 +            cmon_puts( b, "\\u00" );
 +            cmon_putc( b, hex[(c >> 4) & 0xf] );
 +            cmon_putc( b, hex[c & 0xf] );
-+        }
+         }
+-        if (!is_ret_val( arg_types[i+1] )) TRACE( "," );
 +        else cmon_putc( b, (char)c );
 +        break;
-+    }
+     }
+-    *nb_args = pos;
+-    if (arg_types[0] == 't')
 +}
 +
 +static void cmon_put_json_str_a( struct cmon_buf *b, const char *s )
@@ -572,20 +947,39 @@ index b24837e..6c33b00 100644
 +    int i;
 +    cmon_putc( b, '"' );
 +    __TRY
-+    {
+     {
+-        *nb_args |= 0x80000000;  /* thiscall/fastcall */
+-        if (arg_types[1] == 't') *nb_args |= 0x40000000;  /* fastcall */
 +        for (i = 0; i < cmon_max_str && s[i]; i++)
 +            cmon_put_json_char( b, (unsigned char)s[i] );
-+    }
+     }
+-    TRACE( ") ret=%08lx\n", stack[-1] );
+-    return entry_point->orig_func;
 +    __EXCEPT_ALL
 +    {
 +        cmon_puts( b, "<unreadable>" );
 +    }
 +    __ENDTRY
 +    cmon_putc( b, '"' );
-+}
-+
+ }
+ 
+-/***********************************************************************
+- *           relay_trace_exit
+- */
+-void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
+-                              void *retaddr, LONGLONG retval )
 +static void cmon_put_json_str_w( struct cmon_buf *b, const WCHAR *s )
-+{
+ {
+-    const char *arg_types = descr->args_string + HIWORD(idx);
+-
+-    TRACE( "\1Ret  %s()", func_name( descr->private, LOWORD(idx) ));
+-
+-    while (!is_ret_val( *arg_types )) arg_types++;
+-    if (*arg_types == 'J')  /* int64 return value */
+-        TRACE( " retval=%08x%08x ret=%08x\n",
+-               (UINT)(retval >> 32), (UINT)retval, (UINT)retaddr );
+-    else
+-        TRACE( " retval=%08x ret=%08x\n", (UINT)retval, (UINT)retaddr );
 +    int i;
 +    cmon_putc( b, '"' );
 +    __TRY
@@ -614,24 +1008,131 @@ index b24837e..6c33b00 100644
 +    }
 +    __ENDTRY
 +    cmon_putc( b, '"' );
-+}
-+
+ }
+ 
+-extern LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx );
+-__ASM_STDCALL_FUNC( relay_call, 8,
+-                   "pushl %ebp\n\t"
+-                   __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t")
+-                   __ASM_CFI(".cfi_rel_offset %ebp,0\n\t")
+-                   "movl %esp,%ebp\n\t"
+-                   __ASM_CFI(".cfi_def_cfa_register %ebp\n\t")
+-                   "pushl %esi\n\t"
+-                  __ASM_CFI(".cfi_rel_offset %esi,-4\n\t")
+-                   "pushl %edi\n\t"
+-                  __ASM_CFI(".cfi_rel_offset %edi,-8\n\t")
+-                   "pushl %ecx\n\t"
+-                  __ASM_CFI(".cfi_rel_offset %ecx,-12\n\t")
+-                   /* trace the parameters */
+-                   "pushl %eax\n\t"
+-                   "pushl %esp\n\t"  /* number of args return ptr */
+-                   "leal 20(%ebp),%esi\n\t"  /* stack */
+-                   "pushl %esi\n\t"
+-                   "pushl 12(%ebp)\n\t"
+-                   "pushl 8(%ebp)\n\t"
+-                   "call " __ASM_STDCALL("relay_trace_entry",16) "\n\t"
+-                   /* copy the arguments*/
+-                   "movzwl -16(%ebp),%ecx\n\t"  /* number of args */
+-                   "jecxz 1f\n\t"
+-                   "leal 0(,%ecx,4),%edx\n\t"
+-                   "subl %edx,%esp\n\t"
+-                   "andl $~15,%esp\n\t"
+-                   "movl %esp,%edi\n\t"
+-                   "cld\n\t"
+-                   "rep; movsl\n\t"
+-                   "testl $0x80000000,-16(%ebp)\n\t"  /* thiscall */
+-                   "jz 1f\n\t"
+-                   "popl %ecx\n\t"
+-                   "testl $0x40000000,-16(%ebp)\n\t"  /* fastcall */
+-                   "jz 1f\n\t"
+-                   "popl %edx\n"
+-                   /* call the entry point */
+-                   "1:\tcall *%eax\n\t"
+-                   "movl %eax,%esi\n\t"
+-                   "movl %edx,%edi\n\t"
+-                   /* trace the return value */
+-                   "leal -20(%ebp),%esp\n\t"
+-                   "pushl %edx\n\t"
+-                   "pushl %eax\n\t"
+-                   "pushl 16(%ebp)\n\t"
+-                   "pushl 12(%ebp)\n\t"
+-                   "pushl 8(%ebp)\n\t"
+-                   "call " __ASM_STDCALL("relay_trace_exit",20) "\n\t"
+-                   /* restore return value and return */
+-                   "leal -12(%ebp),%esp\n\t"
+-                   "movl %esi,%eax\n\t"
+-                   "movl %edi,%edx\n\t"
+-                   "popl %ecx\n\t"
+-                   __ASM_CFI(".cfi_same_value %ecx\n\t")
+-                   "popl %edi\n\t"
+-                   __ASM_CFI(".cfi_same_value %edi\n\t")
+-                   "popl %esi\n\t"
+-                   __ASM_CFI(".cfi_same_value %esi\n\t")
+-                   "popl %ebp\n\t"
+-                   __ASM_CFI(".cfi_def_cfa %esp,4\n\t")
+-                   __ASM_CFI(".cfi_same_value %ebp\n\t")
+-                   "ret $8" )
+-
+-#elif defined(__arm__)
+-
+-/***********************************************************************
+- *           relay_trace_entry
+- */
+-void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
+-                                 const DWORD *stack, unsigned int *nb_args )
 +static void cmon_put_caller_mod( struct cmon_buf *b, ULONG_PTR retaddr )
-+{
+ {
+-    WORD ordinal = LOWORD(idx);
+-    const char *arg_types = descr->args_string + HIWORD(idx);
+-    struct relay_private_data *data = descr->private;
+-    struct relay_entry_point *entry_point = data->entry_points + ordinal;
+-    unsigned int i, pos;
+-    unsigned int float_pos = 0, double_pos = 0;
+-    const union fpregs { float s[16]; double d[8]; } *fpstack = (const union fpregs *)stack - 1;
+-
+-    TRACE( "\1Call %s(", func_name( data, ordinal ));
+-
+-    for (i = pos = 0; !is_ret_val( arg_types[i] ); i++)
 +    PLDR_DATA_TABLE_ENTRY entry = NULL;
 +    cmon_putc( b, '"' );
 +    if (retaddr && LdrFindEntryForAddress( (void *)retaddr, &entry ) == STATUS_SUCCESS && entry)
-+    {
+     {
+-        switch (arg_types[i])
 +        int i;
 +        if (entry->BaseDllName.Buffer && entry->BaseDllName.Length)
-+        {
+         {
+-        case 'j': /* int64 */
+-            pos = (pos + 1) & ~1;
+-            TRACE( "%lx%08lx", stack[pos+1], stack[pos] );
+-            pos += 2;
+-            break;
+-        case 'k': /* int128 */
+-            TRACE( "{%08lx,%08lx,%08lx,%08lx}", stack[pos], stack[pos+1], stack[pos+2], stack[pos+3] );
+-            pos += 4;
+-            break;
+-        case 's': /* str */
+-            trace_string_a( stack[pos++] );
+-            break;
+-        case 'w': /* wstr */
+-            trace_string_w( stack[pos++] );
+-            break;
+-        case 'f': /* float */
+-            if (!(float_pos % 2)) float_pos = max( float_pos, double_pos * 2 );
+-            if (float_pos < 16)
 +            int n = entry->BaseDllName.Length / sizeof(WCHAR);
 +            if (n > 64) n = 64;
 +            for (i = 0; i < n; i++)
-+            {
+             {
+-                TRACE( "%g", fpstack->s[float_pos++] );
+-                break;
 +                WCHAR wc = entry->BaseDllName.Buffer[i];
 +                if (wc < 0x80) cmon_put_json_char( b, (unsigned char)wc );
-+            }
+             }
+-            TRACE( "%g", *(const float *)&stack[pos++] );
+-            break;
+-        case 'd': /* double */
+-            double_pos = max( (float_pos + 1) / 2, double_pos );
+-            if (double_pos < 8)
 +        }
 +        cmon_putc( b, '+' );
 +        cmon_put_hex( b, (ULONGLONG)(retaddr - (ULONG_PTR)entry->DllBase) );
@@ -641,6 +1142,131 @@ index b24837e..6c33b00 100644
 +        cmon_put_hex( b, (ULONGLONG)retaddr );
 +    }
 +    cmon_putc( b, '"' );
++}
++
++static void cmon_put_module( struct cmon_buf *b, ULONG_PTR addr )
++{
++    PLDR_DATA_TABLE_ENTRY entry = NULL;
++    cmon_putc( b, '"' );
++    if (addr && LdrFindEntryForAddress( (void *)addr, &entry ) == STATUS_SUCCESS && entry)
++    {
++        int i, n;
++        if (entry->BaseDllName.Buffer && entry->BaseDllName.Length)
++        {
++            n = entry->BaseDllName.Length / sizeof(WCHAR);
++            if (n > 64) n = 64;
++            for (i = 0; i < n; i++)
+             {
+-                TRACE( "%g", fpstack->d[double_pos++] );
+-                break;
++                WCHAR wc = entry->BaseDllName.Buffer[i];
++                if (wc < 0x80) cmon_put_json_char( b, (unsigned char)wc );
+             }
+-            pos = (pos + 1) & ~1;
+-            TRACE( "%g", *(const double *)&stack[pos] );
+-            pos += 2;
+-            break;
+-        case 'i': /* long */
+-        default:
+-            TRACE( "%08lx", stack[pos++] );
+-            break;
+         }
+-        if (!is_ret_val( arg_types[i+1] )) TRACE( "," );
++        cmon_putc( b, '+' );
++        cmon_put_hex( b, (ULONGLONG)(addr - (ULONG_PTR)entry->DllBase) );
+     }
++    else
++        cmon_put_hex( b, (ULONGLONG)addr );
++    cmon_putc( b, '"' );
++}
+ 
+-    if (float_pos || double_pos)
++static void cmon_put_hexq( struct cmon_buf *b, ULONGLONG val )
++{
++    cmon_putc( b, '"' );
++    cmon_put_hex( b, val );
++    cmon_putc( b, '"' );
++}
++
++/* Decode a MEMORY_BASIC_INFORMATION read from the caller's buffer (old layout:
++ * BaseAddress, AllocationBase, AllocProtect, RegionSize, State, Protect, Type). */
++static void cmon_emit_mbi( struct cmon_buf *b, const void *buf, SIZE_T len )
++{
++    MEMORY_BASIC_INFORMATION mbi;
++    SIZE_T n = len < sizeof(mbi) ? len : sizeof(mbi);
++    const unsigned char *src = (const unsigned char *)buf;
++    BOOL ok = FALSE;
++
++    if (!buf || n < sizeof(ULONG_PTR)) return;
++    __TRY
+     {
+-        pos |= 0x80000000;
+-        stack = (const DWORD *)fpstack;  /* retaddr is below the fp regs */
++        memcpy( &mbi, src, n );
++        ok = TRUE;
+     }
+-    *nb_args = pos;
+-    TRACE( ") ret=%08lx\n", stack[-1] );
+-    return entry_point->orig_func;
++    __EXCEPT_ALL { ok = FALSE; }
++    __ENDTRY
++    if (!ok) return;
++
++    cmon_puts( b, ",\"base\":" );
++    cmon_put_hexq( b, (ULONGLONG)(ULONG_PTR)mbi.BaseAddress );
++    cmon_puts( b, ",\"alloc_base\":" );
++    cmon_put_hexq( b, (ULONGLONG)(ULONG_PTR)mbi.AllocationBase );
++    cmon_puts( b, ",\"region\":" );
++    cmon_put_dec_u( b, (ULONGLONG)mbi.RegionSize );
++    cmon_puts( b, ",\"state\":" );
++    cmon_put_dec_u( b, (ULONGLONG)mbi.State );
++    cmon_puts( b, ",\"protect\":" );
++    cmon_put_dec_u( b, (ULONGLONG)mbi.Protect );
++    cmon_puts( b, ",\"type\":" );
++    cmon_put_dec_u( b, (ULONGLONG)mbi.Type );
+ }
+ 
+-/***********************************************************************
+- *           relay_trace_exit
+- */
+-void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
+-                              DWORD retaddr, LONGLONG retval )
++/* Decode a UNICODE_STRING returned by MemoryMappedFilenameInformation. */
++static void cmon_emit_mapped_filename( struct cmon_buf *b, const void *buf, SIZE_T len )
+ {
+-    const char *arg_types = descr->args_string + HIWORD(idx);
++    UNICODE_STRING us;
++    SIZE_T n = len < sizeof(us) ? len : sizeof(us);
++    BOOL ok = FALSE;
++    WCHAR tmp[520];
++    int i, cnt;
+ 
+-    TRACE( "\1Ret  %s()", func_name( descr->private, LOWORD(idx) ));
++    if (!buf || n < sizeof(us)) return;
++    __TRY
++    {
++        memcpy( &us, buf, n );
++        ok = (us.Buffer && us.Length > 0 && (us.Length / sizeof(WCHAR)) < 520);
++    }
++    __EXCEPT_ALL { ok = FALSE; }
++    __ENDTRY
++    if (!ok) return;
+ 
+-    while (!is_ret_val( *arg_types )) arg_types++;
+-    if (*arg_types == 'J')  /* int64 return value */
+-        TRACE( " retval=%08x%08x ret=%08lx\n",
+-               (UINT)(retval >> 32), (UINT)retval, retaddr );
++    cnt = us.Length / sizeof(WCHAR);
++    __TRY
++    {
++        for (i = 0; i < cnt; i++) tmp[i] = us.Buffer[i];
++    }
++    __EXCEPT_ALL { return; }
++    __ENDTRY
++    tmp[cnt] = 0;
++
++    cmon_puts( b, ",\"mapped_file\":" );
++    cmon_put_json_str_w( b, tmp );
 +}
 +
 +static void cmon_flush( struct cmon_buf *b )
@@ -654,9 +1280,53 @@ index b24837e..6c33b00 100644
 +        h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
 +    if (!h) return;
 +
-+    if (!cmon_try_lock( &cmon_write_lock, 20000 )) return;
-+    NtWriteFile( h, NULL, NULL, NULL, &io, b->data, (ULONG)b->pos, NULL, NULL );
-+    cmon_spin_unlock( &cmon_write_lock );
++    /* Whole-line write under a real lock. Never drop a write: a missing write
++     * would move the file position and splice later lines together. */
++    if (cmon_write_cs_init)
++    {
++        RtlEnterCriticalSection( &cmon_write_cs );
++        NtWriteFile( h, NULL, NULL, NULL, &io, b->data, (ULONG)b->pos, NULL, NULL );
++        RtlLeaveCriticalSection( &cmon_write_cs );
++    }
++    else if (cmon_try_lock( &cmon_write_lock, 20000 ))
++    {
++        NtWriteFile( h, NULL, NULL, NULL, &io, b->data, (ULONG)b->pos, NULL, NULL );
++        cmon_spin_unlock( &cmon_write_lock );
++    }
+     else
+-        TRACE( " retval=%08x ret=%08lx\n", (UINT)retval, retaddr );
++        NtWriteFile( h, NULL, NULL, NULL, &io, b->data, (ULONG)b->pos, NULL, NULL );
+ }
+ 
+-extern LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx, const DWORD *stack );
+-__ASM_GLOBAL_FUNC( relay_call,
+-                   "push {r4-r8,lr}\n\t"
+-                   "sub sp, #16\n\t"
+-                   "mov r6, r2\n\t"
+-                   "add r3, sp, #12\n\t"
+-                   "mov r7, r0\n\t"
+-                   "mov r8, r1\n\t"
+-                   "bl relay_trace_entry\n\t"
+-                   "mov ip, r0\n\t"  /* entry point */
+-                   "mov r5, sp\n\t"
+-                   "ldr r1, [sp, #12]\n\t"  /* number of args */
+-                   "lsl r3, r1, #2\n\t"
+-                   "subs r3, #16\n\t"   /* first 4 args are in registers */
+-                   "ble 2f\n\t"
+-                   "add r3, #7\n\t"
+-                   "and r3, #~7\n"
+-                   "sub sp, r3\n\t"
+-                   "add r2, r6, #16\n\t"   /* skip r0-r3 */
++/* Flush and close the trace log. Called from LdrShutdownProcess so the final
++ * ExitProcess frame is on disk before teardown. Each line is written
++ * synchronously by cmon_flush, so closing is enough to flush the file. */
++void cmon_shutdown( void )
++{
++    HANDLE h = cmon_log_handle;
++
++    if (!h) return;
++    cmon_log_handle = NULL;
++    NtClose( h );
 +}
 +
 +static ULONGLONG cmon_now_us( void )
@@ -746,11 +1416,28 @@ index b24837e..6c33b00 100644
 +    call_id = InterlockedIncrement( &cmon_next_id );
 +    if (slot->depth < CMON_MAX_DEPTH)
 +    {
-+        slot->call_ids[slot->depth] = call_id;
-+        slot->watch[slot->depth].kind = 0;
-+        slot->watch[slot->depth].ptr = NULL;
-+        slot->watch[slot->depth].len_ptr = NULL;
-+        slot->watch[slot->depth].max_len = 0;
++        int d = slot->depth;
++        slot->call_ids[d] = call_id;
++        slot->watch[d].kind = 0;
++        slot->watch[d].ptr = NULL;
++        slot->watch[d].len_ptr = NULL;
++        slot->watch[d].max_len = 0;
++        slot->info[d].qvm_buf = NULL;
++        slot->info[d].qvm_len = 0;
++        slot->info[d].qvm_class = 0;
++        slot->info[d].err_ptr = NULL;
++        if (ep->name && !strcmp( ep->name, "NtQueryVirtualMemory" ) && nb_args >= 6)
++        {
++            /* args: (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS class,
++             *        PVOID buffer, SIZE_T len, SIZE_T *ret_len) */
++            slot->info[d].qvm_buf = (void *)stack[3];
++            slot->info[d].qvm_len = (SIZE_T)stack[4];
++            slot->info[d].qvm_class = (ULONG)stack[2];
++        }
++        else if (ep->name && !strcmp( ep->name, "RtlGetLastWin32Error" ) && nb_args == 0)
++            slot->info[d].err_ptr = (void *)stack[-1];
++        else if (ep->name && !strcmp( ep->name, "RtlSetLastWin32Error" ) && nb_args >= 1)
++            slot->info[d].err_ptr = (void *)(ULONG_PTR)stack[0];
 +    }
 +
 +    b.pos = 0;
@@ -824,10 +1511,10 @@ index b24837e..6c33b00 100644
 +        }
 +        else if (!strcmp( ep->name, "DecryptMessage" ) && slot->depth < CMON_MAX_DEPTH && !IS_INTARG( stack[1] ))
 +        {
-+            slot->watch[slot->depth].kind = 3;
-+            slot->watch[slot->depth].ptr = (const void *)stack[1];
-+            slot->watch[slot->depth].len_ptr = NULL;
-+            slot->watch[slot->depth].max_len = (DWORD)cmon_max_buf;
++            slot->watch[slot->depth - 1].kind = 3;
++            slot->watch[slot->depth - 1].ptr = (const void *)stack[1];
++            slot->watch[slot->depth - 1].len_ptr = NULL;
++            slot->watch[slot->depth - 1].max_len = (DWORD)cmon_max_buf;
 +        }
 +        else if (slot->depth < CMON_MAX_DEPTH && !IS_INTARG( stack[1] ))
 +        {
@@ -836,17 +1523,17 @@ index b24837e..6c33b00 100644
 +                 !strcmp( ep->name, "InternetReadFile" )) &&
 +                nb_args >= 4)
 +            {
-+                slot->watch[slot->depth].kind = 1;
-+                slot->watch[slot->depth].ptr = (const void *)stack[1];
-+                slot->watch[slot->depth].len_ptr = !IS_INTARG( stack[3] ) ? (const DWORD *)stack[3] : NULL;
-+                slot->watch[slot->depth].max_len = !strcmp( ep->name, "ReadFile" ) && (DWORD)stack[2] > 256 ? 256 : (DWORD)stack[2];
++                slot->watch[slot->depth - 1].kind = 1;
++                slot->watch[slot->depth - 1].ptr = (const void *)stack[1];
++                slot->watch[slot->depth - 1].len_ptr = !IS_INTARG( stack[3] ) ? (const DWORD *)stack[3] : NULL;
++                slot->watch[slot->depth - 1].max_len = !strcmp( ep->name, "ReadFile" ) && (DWORD)stack[2] > 256 ? 256 : (DWORD)stack[2];
 +            }
 +            else if (!strcmp( ep->name, "recv" ))
 +            {
-+                slot->watch[slot->depth].kind = 2;
-+                slot->watch[slot->depth].ptr = (const void *)stack[1];
-+                slot->watch[slot->depth].len_ptr = NULL;
-+                slot->watch[slot->depth].max_len = (DWORD)stack[2];
++                slot->watch[slot->depth - 1].kind = 2;
++                slot->watch[slot->depth - 1].ptr = (const void *)stack[1];
++                slot->watch[slot->depth - 1].len_ptr = NULL;
++                slot->watch[slot->depth - 1].max_len = (DWORD)stack[2];
 +            }
 +        }
 +
@@ -855,6 +1542,8 @@ index b24837e..6c33b00 100644
 +            static const char hex[] = "0123456789abcdef";
 +            DWORD cap = !strcmp( ep->name, "WriteFile" ) ? 256 : (DWORD)cmon_max_buf;
 +            DWORD n = in_len < cap ? in_len : cap;
++            /* never let hex capture overflow the fixed 16 KiB line buffer */
++            if (n > 2048) n = 2048;
 +            DWORD j;
 +            cmon_puts( &b, ",\"buf\":\"" );
 +            __TRY
@@ -875,7 +1564,8 @@ index b24837e..6c33b00 100644
 +        }
 +    }
 +
-+    slot->depth++;
++    if (slot->depth < CMON_MAX_DEPTH - 1)
++        slot->depth++;
 +    cmon_putc( &b, '}' );
 +    cmon_flush( &b );
 +
@@ -890,6 +1580,7 @@ index b24837e..6c33b00 100644
 +    struct cmon_buf b;
 +    LONG call_id = 0;
 +    struct cmon_buf_watch watch = {0};
++    struct cmon_call_info info = {0};
 +    DWORD gle = NtCurrentTeb()->LastErrorValue;
 +
 +    if (cmon_exclude_noisy && (cmon_is_noisy_dll( data->dllname ) || cmon_is_noisy_fn( ep->name ))) return;
@@ -897,14 +1588,17 @@ index b24837e..6c33b00 100644
 +    if (!slot || slot->in_tracer) return;
 +    slot->in_tracer = 1;
 +
-+    if (slot->depth > 0)
++    if (slot->depth > 0 && slot->depth <= CMON_MAX_DEPTH)
 +    {
 +        slot->depth--;
 +        if (slot->depth < CMON_MAX_DEPTH)
 +        {
 +            call_id = slot->call_ids[slot->depth];
 +            watch = slot->watch[slot->depth];
++            info = slot->info[slot->depth];
 +            slot->watch[slot->depth].kind = 0;
++            slot->info[slot->depth].qvm_buf = NULL;
++            slot->info[slot->depth].err_ptr = NULL;
 +        }
 +    }
 +
@@ -933,6 +1627,62 @@ index b24837e..6c33b00 100644
 +    cmon_puts( &b, ",\"gle\":" );
 +    cmon_put_dec_u( &b, (ULONGLONG)gle );
 +
++    if (ep->name && !strcmp( ep->name, "NtQueryVirtualMemory" ))
++    {
++        cmon_puts( &b, ",\"qvm_class\":" );
++        cmon_put_dec_u( &b, (ULONGLONG)info.qvm_class );
++        if (retval == 0)
++        {
++            if (info.qvm_class == 0)
++                cmon_emit_mbi( &b, info.qvm_buf, info.qvm_len );
++            else if (info.qvm_class == 2) /* MemoryMappedFilenameInformation */
++                cmon_emit_mapped_filename( &b, info.qvm_buf, info.qvm_len );
++        }
++    }
++
++    if (ep->name && !strcmp( ep->name, "RtlGetLastWin32Error" ) && info.err_ptr)
++    {
++        DWORD v = 0;
++        __TRY { v = *(const DWORD *)info.err_ptr; } __EXCEPT_ALL { v = 0; } __ENDTRY
++        cmon_puts( &b, ",\"err_val\":" );
++        cmon_put_dec_u( &b, (ULONGLONG)v );
++    }
++    else if (ep->name && !strcmp( ep->name, "RtlSetLastWin32Error" ) && info.err_ptr)
++    {
++        cmon_puts( &b, ",\"err_set\":" );
++        cmon_put_hexq( &b, (ULONGLONG)(ULONG_PTR)info.err_ptr );
++    }
++
++    if (ep->name && !strcmp( ep->name, "ExitProcess" ))
++    {
++        ULONG_PTR frame, ret;
++        int k;
++        ULONG_PTR bp_addr = 0;
++        /* walk the caller's rbp chain: frame 0 is our caller, whose saved
++         * return address is the caller of the API. */
++        __TRY { bp_addr = *(ULONG_PTR *)retaddr; } __EXCEPT_ALL { bp_addr = 0; } __ENDTRY
++        cmon_puts( &b, ",\"exiting\":true" );
++        cmon_puts( &b, ",\"stack\":[" );
++        for (k = 0; k < 16 && bp_addr; k++)
++        {
++            BOOL ok = FALSE;
++            __TRY { frame = *(ULONG_PTR *)bp_addr; ret = *(ULONG_PTR *)(bp_addr + 8); ok = TRUE; } __EXCEPT_ALL { ok = FALSE; } __ENDTRY
++            if (!ok) break;
++            __TRY
++            {
++                if (k) cmon_putc( &b, ',' );
++                cmon_putc( &b, '{' );
++                cmon_puts( &b, "\"a\":" );
++                cmon_put_module( &b, ret );
++                cmon_putc( &b, '}' );
++            }
++            __EXCEPT_ALL { break; } __ENDTRY
++            if (frame <= bp_addr) break;
++            bp_addr = frame;
++        }
++        cmon_putc( &b, ']' );
++    }
++
 +    if (watch.kind != 0 && watch.ptr && cmon_max_buf > 0)
 +    {
 +        DWORD out_len = 0;
@@ -960,6 +1710,10 @@ index b24837e..6c33b00 100644
 +        {
 +            static const char hex[] = "0123456789abcdef";
 +            DWORD n = out_len < (DWORD)cmon_max_buf ? out_len : (DWORD)cmon_max_buf;
++            /* never let hex capture overflow the fixed 16 KiB line buffer */
++            if (n > 2048) n = 2048;
++            /* never let hex capture overflow the fixed 16 KiB line buffer */
++            if (n > 2048) n = 2048;
 +            DWORD j;
 +            cmon_puts( &b, ",\"buf\":\"" );
 +            __TRY
@@ -986,14 +1740,221 @@ index b24837e..6c33b00 100644
 +    slot->in_tracer = 0;
 +}
 +
- /* compare an ASCII and a Unicode string without depending on the current codepage */
- static inline int strcmpAW( const char *strA, const WCHAR *strW )
- {
-@@ -297,11 +1127,116 @@ static void trace_string_w( INT_PTR ptr )
-     else TRACE( "%08Ix", ptr );
- }
- 
--#ifdef __i386__
++/* compare an ASCII and a Unicode string without depending on the current codepage */
++static inline int strcmpAW( const char *strA, const WCHAR *strW )
++{
++    while (*strA && ((unsigned char)*strA == *strW)) { strA++; strW++; }
++    return (unsigned char)*strA - *strW;
++}
++
++/***********************************************************************
++ *           build_list
++ *
++ * Build a function list from a ';'-separated string.
++ */
++static const WCHAR **build_list( const WCHAR *buffer )
++{
++    int count = 1;
++    const WCHAR *p = buffer;
++    const WCHAR **ret;
++
++    while ((p = wcschr( p, ';' )))
++    {
++        count++;
++        p++;
++    }
++    /* allocate count+1 pointers, plus the space for a copy of the string */
++    if ((ret = RtlAllocateHeap( GetProcessHeap(), 0,
++                                (count+1) * sizeof(WCHAR*) + (wcslen(buffer)+1) * sizeof(WCHAR) )))
++    {
++        WCHAR *str = (WCHAR *)(ret + count + 1);
++        WCHAR *q = str;
++
++        wcscpy( str, buffer );
++        count = 0;
++        for (;;)
++        {
++            ret[count++] = q;
++            if (!(q = wcschr( q, ';' ))) break;
++            *q++ = 0;
++        }
++        ret[count++] = NULL;
++    }
++    return ret;
++}
++
++/***********************************************************************
++ *           load_list_value
++ *
++ * Load a function list from a registry value.
++ */
++static const WCHAR **load_list( HKEY hkey, const WCHAR *value )
++{
++    char initial_buffer[4096];
++    char *buffer = initial_buffer;
++    DWORD count;
++    NTSTATUS status;
++    UNICODE_STRING name;
++    const WCHAR **list = NULL;
++
++    RtlInitUnicodeString( &name, value );
++    status = NtQueryValueKey( hkey, &name, KeyValuePartialInformation, buffer, sizeof(initial_buffer), &count );
++    if (status == STATUS_BUFFER_OVERFLOW)
++    {
++        buffer = RtlAllocateHeap( GetProcessHeap(), 0, count );
++        status = NtQueryValueKey( hkey, &name, KeyValuePartialInformation, buffer, count, &count );
++    }
++    if (status == STATUS_SUCCESS)
++    {
++        WCHAR *str = (WCHAR *)((KEY_VALUE_PARTIAL_INFORMATION *)buffer)->Data;
++        list = build_list( str );
++        if (list) TRACE( "%s = %s\n", debugstr_w(value), debugstr_w(str) );
++    }
++
++    if (buffer != initial_buffer) RtlFreeHeap( GetProcessHeap(), 0, buffer );
++    return list;
++}
++
++/***********************************************************************
++ *           init_debug_lists
++ *
++ * Build the relay include/exclude function lists.
++ */
++static DWORD WINAPI init_debug_lists( RTL_RUN_ONCE *once, void *param, void **context )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"Software\\Wine\\Debug" );
++    HANDLE root, hkey;
++
++    RtlOpenCurrentUser( KEY_ALL_ACCESS, &root );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, root, NULL );
++
++    /* @@ Wine registry key: HKCU\Software\Wine\Debug */
++    if (NtOpenKey( &hkey, KEY_ALL_ACCESS, &attr )) hkey = 0;
++    NtClose( root );
++    if (!hkey) return TRUE;
++
++    debug_relay_includelist = load_list( hkey, L"RelayInclude" );
++    debug_relay_excludelist = load_list( hkey, L"RelayExclude" );
++    debug_snoop_includelist = load_list( hkey, L"SnoopInclude" );
++    debug_snoop_excludelist = load_list( hkey, L"SnoopExclude" );
++    debug_from_relay_includelist = load_list( hkey, L"RelayFromInclude" );
++    debug_from_relay_excludelist = load_list( hkey, L"RelayFromExclude" );
++    debug_from_snoop_includelist = load_list( hkey, L"SnoopFromInclude" );
++    debug_from_snoop_excludelist = load_list( hkey, L"SnoopFromExclude" );
++
++    NtClose( hkey );
++    return TRUE;
++}
++
++
++/***********************************************************************
++ *           check_list
++ *
++ * Check if a given module and function is in the list.
++ */
++static BOOL check_list( const WCHAR *module, int ordinal, const char *func, const WCHAR *const *list )
++{
++    char ord_str[10];
++
++    sprintf( ord_str, "%d", ordinal );
++    for(; *list; list++)
++    {
++        const WCHAR *p = wcsrchr( *list, '.' );
++        if (p && p > *list)  /* check module and function */
++        {
++            int len = p - *list;
++            if (wcsnicmp( module, *list, len - 1 ) || module[len]) continue;
++            if (p[1] == '*' && !p[2]) return TRUE;
++            if (!strcmpAW( ord_str, p + 1 )) return TRUE;
++            if (func && !strcmpAW( func, p + 1 )) return TRUE;
++        }
++        else  /* function only */
++        {
++            if (func && !strcmpAW( func, *list )) return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           check_relay_include
++ *
++ * Check if a given function must be included in the relay output.
++ */
++static BOOL check_relay_include( const WCHAR *module, int ordinal, const char *func )
++{
++    if (debug_relay_excludelist && check_list( module, ordinal, func, debug_relay_excludelist ))
++        return FALSE;
++    if (debug_relay_includelist && !check_list( module, ordinal, func, debug_relay_includelist ))
++        return FALSE;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           check_from_module
++ *
++ * Check if calls from a given module must be included in the relay/snoop output,
++ * given the exclusion and inclusion lists.
++ */
++static BOOL check_from_module( const WCHAR **includelist, const WCHAR **excludelist, const WCHAR *module )
++{
++    const WCHAR **listitem;
++    BOOL show;
++
++    if (!module) return TRUE;
++    if (!includelist && !excludelist) return TRUE;
++    if (excludelist)
++    {
++        show = TRUE;
++        listitem = excludelist;
++    }
++    else
++    {
++        show = FALSE;
++        listitem = includelist;
++    }
++    for(; *listitem; listitem++)
++    {
++        int len;
++
++        if (!wcsicmp( *listitem, module )) return !show;
++        len = wcslen( *listitem );
++        if (!wcsnicmp( *listitem, module, len ) && !wcsicmp( module + len, L".dll" ))
++            return !show;
++    }
++    return show;
++}
++
++
++static BOOL is_ret_val( char type )
++{
++    return type >= 'A' && type <= 'Z';
++}
++
++static const char *func_name( struct relay_private_data *data, unsigned int ordinal )
++{
++    struct relay_entry_point *entry_point = data->entry_points + ordinal;
++
++    if (entry_point->name)
++        return wine_dbg_sprintf( "%s.%s", data->dllname, entry_point->name );
++    else
++        return wine_dbg_sprintf( "%s.%u", data->dllname, data->base + ordinal );
++}
++
++static void trace_string_a( INT_PTR ptr )
++{
++    if (!IS_INTARG( ptr )) TRACE( "%08Ix %s", ptr, debugstr_a( (char *)ptr ));
++    else TRACE( "%08Ix", ptr );
++}
++
++static void trace_string_w( INT_PTR ptr )
++{
++    if (!IS_INTARG( ptr )) TRACE( "%08Ix %s", ptr, debugstr_w( (WCHAR *)ptr ));
++    else TRACE( "%08Ix", ptr );
++}
++
 +#ifdef __i386__
 +
 +/***********************************************************************
@@ -1103,17 +2064,371 @@ index b24837e..6c33b00 100644
 +    }
 +    NtClose( hsrc );
 +}
++
++void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
++                                 const DWORD *stack, unsigned int *nb_args )
++{
++    WORD ordinal = LOWORD(idx);
++    const char *arg_types = descr->args_string + HIWORD(idx);
++    struct relay_private_data *data = descr->private;
++    struct relay_entry_point *entry_point = data->entry_points + ordinal;
++    unsigned int i, pos;
++
++    TRACE( "\1Call %s(", func_name( data, ordinal ));
++
++    for (i = pos = 0; !is_ret_val( arg_types[i] ); i++)
++    {
++        switch (arg_types[i])
++        {
++        case 'j': /* int64 */
++            TRACE( "%lx%08lx", stack[pos+1], stack[pos] );
++            pos += 2;
++            break;
++        case 'k': /* int128 */
++            TRACE( "{%08lx,%08lx,%08lx,%08lx}", stack[pos], stack[pos+1], stack[pos+2], stack[pos+3] );
++            pos += 4;
++            break;
++        case 's': /* str */
++            trace_string_a( stack[pos++] );
++            break;
++        case 'w': /* wstr */
++            trace_string_w( stack[pos++] );
++            break;
++        case 'f': /* float */
++            TRACE( "%g", *(const float *)&stack[pos++] );
++            break;
++        case 'd': /* double */
++            TRACE( "%g", *(const double *)&stack[pos] );
++            pos += 2;
++            break;
++        case 'i': /* long */
++        default:
++            TRACE( "%08lx", stack[pos++] );
++            break;
++        }
++        if (!is_ret_val( arg_types[i+1] )) TRACE( "," );
++    }
++    *nb_args = pos;
++    if (arg_types[0] == 't')
++    {
++        *nb_args |= 0x80000000;  /* thiscall/fastcall */
++        if (arg_types[1] == 't') *nb_args |= 0x40000000;  /* fastcall */
++    }
++    TRACE( ") ret=%08lx\n", stack[-1] );
++    return entry_point->orig_func;
++}
++
++/***********************************************************************
++ *           relay_trace_exit
++ */
++void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
++                              void *retaddr, LONGLONG retval )
++{
++    const char *arg_types = descr->args_string + HIWORD(idx);
++
++    TRACE( "\1Ret  %s()", func_name( descr->private, LOWORD(idx) ));
++
++    while (!is_ret_val( *arg_types )) arg_types++;
++    if (*arg_types == 'J')  /* int64 return value */
++        TRACE( " retval=%08x%08x ret=%08x\n",
++               (UINT)(retval >> 32), (UINT)retval, (UINT)retaddr );
++    else
++        TRACE( " retval=%08x ret=%08x\n", (UINT)retval, (UINT)retaddr );
++}
++
++extern LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx );
++__ASM_STDCALL_FUNC( relay_call, 8,
++                   "pushl %ebp\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t")
++                   __ASM_CFI(".cfi_rel_offset %ebp,0\n\t")
++                   "movl %esp,%ebp\n\t"
++                   __ASM_CFI(".cfi_def_cfa_register %ebp\n\t")
++                   "pushl %esi\n\t"
++                  __ASM_CFI(".cfi_rel_offset %esi,-4\n\t")
++                   "pushl %edi\n\t"
++                  __ASM_CFI(".cfi_rel_offset %edi,-8\n\t")
++                   "pushl %ecx\n\t"
++                  __ASM_CFI(".cfi_rel_offset %ecx,-12\n\t")
++                   /* trace the parameters */
++                   "pushl %eax\n\t"
++                   "pushl %esp\n\t"  /* number of args return ptr */
++                   "leal 20(%ebp),%esi\n\t"  /* stack */
++                   "pushl %esi\n\t"
++                   "pushl 12(%ebp)\n\t"
++                   "pushl 8(%ebp)\n\t"
++                   "call " __ASM_STDCALL("relay_trace_entry",16) "\n\t"
++                   /* copy the arguments*/
++                   "movzwl -16(%ebp),%ecx\n\t"  /* number of args */
++                   "jecxz 1f\n\t"
++                   "leal 0(,%ecx,4),%edx\n\t"
++                   "subl %edx,%esp\n\t"
++                   "andl $~15,%esp\n\t"
++                   "movl %esp,%edi\n\t"
++                   "cld\n\t"
++                   "rep; movsl\n\t"
++                   "testl $0x80000000,-16(%ebp)\n\t"  /* thiscall */
++                   "jz 1f\n\t"
++                   "popl %ecx\n\t"
++                   "testl $0x40000000,-16(%ebp)\n\t"  /* fastcall */
++                   "jz 1f\n\t"
++                   "popl %edx\n"
++                   /* call the entry point */
++                   "1:\tcall *%eax\n\t"
++                   "movl %eax,%esi\n\t"
++                   "movl %edx,%edi\n\t"
++                   /* trace the return value */
++                   "leal -20(%ebp),%esp\n\t"
++                   "pushl %edx\n\t"
++                   "pushl %eax\n\t"
++                   "pushl 16(%ebp)\n\t"
++                   "pushl 12(%ebp)\n\t"
++                   "pushl 8(%ebp)\n\t"
++                   "call " __ASM_STDCALL("relay_trace_exit",20) "\n\t"
++                   /* restore return value and return */
++                   "leal -12(%ebp),%esp\n\t"
++                   "movl %esi,%eax\n\t"
++                   "movl %edi,%edx\n\t"
++                   "popl %ecx\n\t"
++                   __ASM_CFI(".cfi_same_value %ecx\n\t")
++                   "popl %edi\n\t"
++                   __ASM_CFI(".cfi_same_value %edi\n\t")
++                   "popl %esi\n\t"
++                   __ASM_CFI(".cfi_same_value %esi\n\t")
++                   "popl %ebp\n\t"
++                   __ASM_CFI(".cfi_def_cfa %esp,4\n\t")
++                   __ASM_CFI(".cfi_same_value %ebp\n\t")
++                   "ret $8" )
++
++#elif defined(__arm__)
++
++/***********************************************************************
++ *           relay_trace_entry
++ */
++static void cmon_snapshot_file_w( const WCHAR *dos_path, const WCHAR *tag )
++{
++    UNICODE_STRING src_nt, dst_nt;
++    OBJECT_ATTRIBUTES src_oa, dst_oa;
++    IO_STATUS_BLOCK io;
++    HANDLE hsrc = NULL, hdst = NULL;
++    FILE_STANDARD_INFORMATION fsi;
++    WCHAR dst_path[640];
++    const WCHAR *base = dos_path;
++    const WCHAR *p;
++    LONG seq;
++    unsigned char buf[16384];
++    ULONGLONG total = 0;
++    const ULONGLONG max_bytes = 8ULL * 1024ULL * 1024ULL;
++    NTSTATUS status;
++    int pos = 0, i;
++
++    if (!dos_path || IS_INTARG( dos_path )) return;
++
++    __TRY
++    {
++        for (p = dos_path; *p; p++)
++            if (*p == '\\' || *p == '/') base = p + 1;
++        if (!*base) return;
++    }
++    __EXCEPT_ALL
++    {
++        return;
++    }
++    __ENDTRY
++
++    /* Skip our own trace/snapshot directory to avoid recursion */
++    if (wcsstr( dos_path, L"cmon_out" ) || wcsstr( dos_path, L"CMon" )) return;
++
++    if (!RtlDosPathNameToNtPathName_U( dos_path, &src_nt, NULL, NULL ))
++        return;
++
++    InitializeObjectAttributes( &src_oa, &src_nt, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    status = NtOpenFile( &hsrc, FILE_READ_DATA | SYNCHRONIZE, &src_oa, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
++    RtlFreeUnicodeString( &src_nt );
++    if (status != STATUS_SUCCESS || !hsrc) return;
++
++    if (NtQueryInformationFile( hsrc, &io, &fsi, sizeof(fsi), FileStandardInformation ) != STATUS_SUCCESS ||
++        fsi.Directory || fsi.EndOfFile.QuadPart <= 0 || (ULONGLONG)fsi.EndOfFile.QuadPart > max_bytes)
++    {
++        NtClose( hsrc );
++        return;
++    }
++
++    seq = InterlockedIncrement( &cmon_snap_seq );
++    {
++        const WCHAR prefix[] = L"\\??\\Z:\\cmon_out\\snapshots\\";
++        WCHAR num[16];
++        int n = 0;
++        LONG v = seq;
++
++        for (i = 0; prefix[i] && pos < 600; i++) dst_path[pos++] = prefix[i];
++        while (v > 0 && n < 12) { num[n++] = (WCHAR)('0' + (v % 10)); v /= 10; }
++        if (n == 0) num[n++] = '0';
++        while (n > 0 && pos < 600) dst_path[pos++] = num[--n];
++        dst_path[pos++] = '_';
++        for (i = 0; tag[i] && pos < 600; i++) dst_path[pos++] = tag[i];
++        dst_path[pos++] = '_';
++        __TRY
++        {
++            for (i = 0; base[i] && pos < 630; i++)
++            {
++                WCHAR wc = base[i];
++                if (wc == '\\' || wc == '/' || wc == ':' || wc == '*' || wc == '?' ||
++                    wc == '"' || wc == '<' || wc == '>' || wc == '|')
++                    wc = '_';
++                dst_path[pos++] = wc;
++            }
++        }
++        __EXCEPT_ALL
++        {
++            NtClose( hsrc );
++            return;
++        }
++        __ENDTRY
++        dst_path[pos] = 0;
++    }
++
++    RtlInitUnicodeString( &dst_nt, dst_path );
++    InitializeObjectAttributes( &dst_oa, &dst_nt, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    status = NtCreateFile( &hdst, FILE_WRITE_DATA | SYNCHRONIZE, &dst_oa, &io, NULL,
++                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OVERWRITE_IF,
++                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 );
++    if (status == STATUS_SUCCESS && hdst)
++    {
++        while (total < max_bytes)
++        {
++            status = NtReadFile( hsrc, NULL, NULL, NULL, &io, buf, sizeof(buf), NULL, NULL );
++            if (status != STATUS_SUCCESS || io.Information == 0) break;
++            if (NtWriteFile( hdst, NULL, NULL, NULL, &io, buf, (ULONG)io.Information, NULL, NULL ) != STATUS_SUCCESS)
++                break;
++            total += (ULONGLONG)io.Information;
++        }
++        NtClose( hdst );
++    }
++    NtClose( hsrc );
++}
++
++void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
++                                 const DWORD *stack, unsigned int *nb_args )
++{
++    WORD ordinal = LOWORD(idx);
++    const char *arg_types = descr->args_string + HIWORD(idx);
++    struct relay_private_data *data = descr->private;
++    struct relay_entry_point *entry_point = data->entry_points + ordinal;
++    unsigned int i, pos;
++    unsigned int float_pos = 0, double_pos = 0;
++    const union fpregs { float s[16]; double d[8]; } *fpstack = (const union fpregs *)stack - 1;
++
++    TRACE( "\1Call %s(", func_name( data, ordinal ));
++
++    for (i = pos = 0; !is_ret_val( arg_types[i] ); i++)
++    {
++        switch (arg_types[i])
++        {
++        case 'j': /* int64 */
++            pos = (pos + 1) & ~1;
++            TRACE( "%lx%08lx", stack[pos+1], stack[pos] );
++            pos += 2;
++            break;
++        case 'k': /* int128 */
++            TRACE( "{%08lx,%08lx,%08lx,%08lx}", stack[pos], stack[pos+1], stack[pos+2], stack[pos+3] );
++            pos += 4;
++            break;
++        case 's': /* str */
++            trace_string_a( stack[pos++] );
++            break;
++        case 'w': /* wstr */
++            trace_string_w( stack[pos++] );
++            break;
++        case 'f': /* float */
++            if (!(float_pos % 2)) float_pos = max( float_pos, double_pos * 2 );
++            if (float_pos < 16)
++            {
++                TRACE( "%g", fpstack->s[float_pos++] );
++                break;
++            }
++            TRACE( "%g", *(const float *)&stack[pos++] );
++            break;
++        case 'd': /* double */
++            double_pos = max( (float_pos + 1) / 2, double_pos );
++            if (double_pos < 8)
++            {
++                TRACE( "%g", fpstack->d[double_pos++] );
++                break;
++            }
++            pos = (pos + 1) & ~1;
++            TRACE( "%g", *(const double *)&stack[pos] );
++            pos += 2;
++            break;
++        case 'i': /* long */
++        default:
++            TRACE( "%08lx", stack[pos++] );
++            break;
++        }
++        if (!is_ret_val( arg_types[i+1] )) TRACE( "," );
++    }
++
++    if (float_pos || double_pos)
++    {
++        pos |= 0x80000000;
++        stack = (const DWORD *)fpstack;  /* retaddr is below the fp regs */
++    }
++    *nb_args = pos;
++    TRACE( ") ret=%08lx\n", stack[-1] );
++    return entry_point->orig_func;
++}
++
++/***********************************************************************
++ *           relay_trace_exit
++ */
++void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
++                              DWORD retaddr, LONGLONG retval )
++{
++    const char *arg_types = descr->args_string + HIWORD(idx);
++
++    TRACE( "\1Ret  %s()", func_name( descr->private, LOWORD(idx) ));
++
++    while (!is_ret_val( *arg_types )) arg_types++;
++    if (*arg_types == 'J')  /* int64 return value */
++        TRACE( " retval=%08x%08x ret=%08lx\n",
++               (UINT)(retval >> 32), (UINT)retval, retaddr );
++    else
++        TRACE( " retval=%08x ret=%08lx\n", (UINT)retval, retaddr );
++}
++
++extern LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx, const DWORD *stack );
++__ASM_GLOBAL_FUNC( relay_call,
++                   "push {r4-r8,lr}\n\t"
++                   "sub sp, #16\n\t"
++                   "mov r6, r2\n\t"
++                   "add r3, sp, #12\n\t"
++                   "mov r7, r0\n\t"
++                   "mov r8, r1\n\t"
++                   "bl relay_trace_entry\n\t"
++                   "mov ip, r0\n\t"  /* entry point */
++                   "mov r5, sp\n\t"
++                   "ldr r1, [sp, #12]\n\t"  /* number of args */
++                   "lsl r3, r1, #2\n\t"
++                   "subs r3, #16\n\t"   /* first 4 args are in registers */
++                   "ble 2f\n\t"
++                   "add r3, #7\n\t"
++                   "and r3, #~7\n"
++                   "sub sp, r3\n\t"
++                   "add r2, r6, #16\n\t"   /* skip r0-r3 */
+                    "1:\tsubs r3, r3, #4\n\t"
+                    "ldr r0, [r2, r3]\n\t"
+                    "str r0, [sp, r3]\n\t"
+@@ -574,111 +1920,1115 @@ __ASM_GLOBAL_FUNC( relay_call,
+                    "add sp, #16\n\t"
+                    "pop {r4-r8,pc}" )
  
--/***********************************************************************
-- *           relay_trace_entry
-- */
- void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
-                                  const DWORD *stack, unsigned int *nb_args )
- {
-@@ -441,6 +1376,111 @@ __ASM_STDCALL_FUNC( relay_call, 8,
- /***********************************************************************
-  *           relay_trace_entry
-  */
+-#elif defined(__aarch64__)
++#elif defined(__aarch64__)
++
++/***********************************************************************
++ *           relay_trace_entry
++ */
 +static void cmon_snapshot_file_w( const WCHAR *dos_path, const WCHAR *tag )
 +{
 +    UNICODE_STRING src_nt, dst_nt;
@@ -1219,127 +2534,115 @@ index b24837e..6c33b00 100644
 +    NtClose( hsrc );
 +}
 +
- void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
-                                  const DWORD *stack, unsigned int *nb_args )
- {
-@@ -579,6 +1619,111 @@ __ASM_GLOBAL_FUNC( relay_call,
- /***********************************************************************
-  *           relay_trace_entry
-  */
-+static void cmon_snapshot_file_w( const WCHAR *dos_path, const WCHAR *tag )
++void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
++                                 const INT_PTR *stack, unsigned int *nb_args )
 +{
-+    UNICODE_STRING src_nt, dst_nt;
-+    OBJECT_ATTRIBUTES src_oa, dst_oa;
-+    IO_STATUS_BLOCK io;
-+    HANDLE hsrc = NULL, hdst = NULL;
-+    FILE_STANDARD_INFORMATION fsi;
-+    WCHAR dst_path[640];
-+    const WCHAR *base = dos_path;
-+    const WCHAR *p;
-+    LONG seq;
-+    unsigned char buf[16384];
-+    ULONGLONG total = 0;
-+    const ULONGLONG max_bytes = 8ULL * 1024ULL * 1024ULL;
-+    NTSTATUS status;
-+    int pos = 0, i;
++    WORD ordinal = LOWORD(idx);
++    const char *arg_types = descr->args_string + HIWORD(idx);
++    struct relay_private_data *data = descr->private;
++    struct relay_entry_point *entry_point = data->entry_points + ordinal;
++    unsigned int i;
 +
-+    if (!dos_path || IS_INTARG( dos_path )) return;
++    TRACE( "\1Call %s(", func_name( data, ordinal ));
 +
-+    __TRY
++    for (i = 0; !is_ret_val( arg_types[i] ); i++)
 +    {
-+        for (p = dos_path; *p; p++)
-+            if (*p == '\\' || *p == '/') base = p + 1;
-+        if (!*base) return;
-+    }
-+    __EXCEPT_ALL
-+    {
-+        return;
-+    }
-+    __ENDTRY
-+
-+    /* Skip our own trace/snapshot directory to avoid recursion */
-+    if (wcsstr( dos_path, L"cmon_out" ) || wcsstr( dos_path, L"CMon" )) return;
-+
-+    if (!RtlDosPathNameToNtPathName_U( dos_path, &src_nt, NULL, NULL ))
-+        return;
-+
-+    InitializeObjectAttributes( &src_oa, &src_nt, OBJ_CASE_INSENSITIVE, NULL, NULL );
-+    status = NtOpenFile( &hsrc, FILE_READ_DATA | SYNCHRONIZE, &src_oa, &io,
-+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-+                         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
-+    RtlFreeUnicodeString( &src_nt );
-+    if (status != STATUS_SUCCESS || !hsrc) return;
-+
-+    if (NtQueryInformationFile( hsrc, &io, &fsi, sizeof(fsi), FileStandardInformation ) != STATUS_SUCCESS ||
-+        fsi.Directory || fsi.EndOfFile.QuadPart <= 0 || (ULONGLONG)fsi.EndOfFile.QuadPart > max_bytes)
-+    {
-+        NtClose( hsrc );
-+        return;
-+    }
-+
-+    seq = InterlockedIncrement( &cmon_snap_seq );
-+    {
-+        const WCHAR prefix[] = L"\\??\\Z:\\cmon_out\\snapshots\\";
-+        WCHAR num[16];
-+        int n = 0;
-+        LONG v = seq;
-+
-+        for (i = 0; prefix[i] && pos < 600; i++) dst_path[pos++] = prefix[i];
-+        while (v > 0 && n < 12) { num[n++] = (WCHAR)('0' + (v % 10)); v /= 10; }
-+        if (n == 0) num[n++] = '0';
-+        while (n > 0 && pos < 600) dst_path[pos++] = num[--n];
-+        dst_path[pos++] = '_';
-+        for (i = 0; tag[i] && pos < 600; i++) dst_path[pos++] = tag[i];
-+        dst_path[pos++] = '_';
-+        __TRY
++        switch (arg_types[i])
 +        {
-+            for (i = 0; base[i] && pos < 630; i++)
-+            {
-+                WCHAR wc = base[i];
-+                if (wc == '\\' || wc == '/' || wc == ':' || wc == '*' || wc == '?' ||
-+                    wc == '"' || wc == '<' || wc == '>' || wc == '|')
-+                    wc = '_';
-+                dst_path[pos++] = wc;
-+            }
++        case 's': /* str */
++            trace_string_a( stack[i] );
++            break;
++        case 'w': /* wstr */
++            trace_string_w( stack[i] );
++            break;
++        case 'i': /* long */
++        default:
++            TRACE( "%08Ix", stack[i] );
++            break;
 +        }
-+        __EXCEPT_ALL
-+        {
-+            NtClose( hsrc );
-+            return;
-+        }
-+        __ENDTRY
-+        dst_path[pos] = 0;
++        if (!is_ret_val( arg_types[i + 1] )) TRACE( "," );
 +    }
-+
-+    RtlInitUnicodeString( &dst_nt, dst_path );
-+    InitializeObjectAttributes( &dst_oa, &dst_nt, OBJ_CASE_INSENSITIVE, NULL, NULL );
-+    status = NtCreateFile( &hdst, FILE_WRITE_DATA | SYNCHRONIZE, &dst_oa, &io, NULL,
-+                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OVERWRITE_IF,
-+                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 );
-+    if (status == STATUS_SUCCESS && hdst)
-+    {
-+        while (total < max_bytes)
-+        {
-+            status = NtReadFile( hsrc, NULL, NULL, NULL, &io, buf, sizeof(buf), NULL, NULL );
-+            if (status != STATUS_SUCCESS || io.Information == 0) break;
-+            if (NtWriteFile( hdst, NULL, NULL, NULL, &io, buf, (ULONG)io.Information, NULL, NULL ) != STATUS_SUCCESS)
-+                break;
-+            total += (ULONGLONG)io.Information;
-+        }
-+        NtClose( hdst );
-+    }
-+    NtClose( hsrc );
++    *nb_args = i;
++    TRACE( ") ret=%08Ix\n", stack[-1] );
++    return entry_point->orig_func;
 +}
 +
- void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
-                                  const INT_PTR *stack, unsigned int *nb_args )
- {
-@@ -679,6 +1824,280 @@ static LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx,
++/***********************************************************************
++ *           relay_trace_exit
++ */
++void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
++                              INT_PTR retaddr, INT_PTR retval )
++{
++    TRACE( "\1Ret  %s() retval=%08Ix ret=%08Ix\n",
++           func_name( descr->private, LOWORD(idx) ), retval, retaddr );
++}
++
++extern LONGLONG CDECL call_entry_point( void *func, int nb_args, const INT_PTR *args );
++__ASM_GLOBAL_FUNC( call_entry_point,
++                   "stp x29, x30, [SP,#-16]!\n\t"
++                   ".seh_save_fplr_x 16\n\t"
++                   "mov x29, SP\n\t"
++                   ".seh_set_fp\n\t"
++                   ".seh_endprologue\n\t"
++                   "ldr x8, [x2, #-32]\n\t"
++                   "mov x9, x0\n\t"
++                   "cbz w1, 2f\n\t"
++                   "mov w10, w1\n\t"
++                   "mov x11, x2\n\t"
++                   "mov x12, #0\n\t"
++                   "ldp x0, x1, [x11], #16\n\t"
++                   "add w12, w12, #2\n\t"
++                   "cmp w12, w10\n\t"
++                   "b.hs 2f\n\t"
++                   "ldp x2, x3, [x11], #16\n\t"
++                   "add w12, w12, #2\n\t"
++                   "cmp w12, w10\n\t"
++                   "b.hs 2f\n\t"
++                   "ldp x4, x5, [x11], #16\n\t"
++                   "add w12, w12, #2\n\t"
++                   "cmp w12, w10\n\t"
++                   "b.hs 2f\n\t"
++                   "ldp x6, x7, [x11], #16\n\t"
++                   "add w12, w12, #2\n\t"
++                   "cmp w12, w10\n\t"
++                   "b.hs 2f\n\t"
++                   "sub w12, w10, #8\n\t"
++                   "lsl w12, w12, #3\n\t"
++                   "sub SP, SP, w12, uxtw\n\t"
++                   "tbz w12, #3, 1f\n\t"
++                   "sub SP, SP, #8\n\t"
++                   "1: sub w12, w12, #8\n\t"
++                   "ldr x13, [x11, x12]\n\t"
++                   "str x13, [SP, x12]\n\t"
++                   "cbnz w12, 1b\n\t"
++                   "2: blr x9\n\t"
++                   "mov SP, x29\n\t"
++                   "ldp x29, x30, [SP], #16\n\t"
++                   "ret\n" )
++
++static LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx, const INT_PTR *stack )
++{
++    unsigned int nb_args;
++    void *func = relay_trace_entry( descr, idx, stack, &nb_args );
++    LONGLONG ret = call_entry_point( func, nb_args, stack );
++    relay_trace_exit( descr, idx, stack[-1], ret );
++    return ret;
++}
++
++#elif defined(__x86_64__)
+ 
  /***********************************************************************
   *           relay_trace_entry
   */
+-void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
+-                                 const INT_PTR *stack, unsigned int *nb_args )
 +static HANDLE WINAPI cmon_deny_open_process( DWORD access, BOOL inherit, DWORD pid )
-+{
+ {
+-    WORD ordinal = LOWORD(idx);
+-    const char *arg_types = descr->args_string + HIWORD(idx);
+-    struct relay_private_data *data = descr->private;
+-    struct relay_entry_point *entry_point = data->entry_points + ordinal;
+-    unsigned int i;
 +    NtCurrentTeb()->LastErrorValue = 5; /* ERROR_ACCESS_DENIED */
 +    return NULL;
 +}
@@ -1457,6 +2760,279 @@ index b24837e..6c33b00 100644
 +    return base[i] == '\0';
 +}
 +
++static BOOL (WINAPI *cmon_orig_get_volume_info_w)( const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD );
++static BOOL (WINAPI *cmon_orig_get_volume_info_a)( const char *, char *, DWORD, DWORD *, DWORD *, DWORD *, char *, DWORD );
++static ULONG (WINAPI *cmon_orig_get_adapters_info)( void *, ULONG * );
++static ULONG (WINAPI *cmon_orig_get_adapters_addresses)( ULONG, ULONG, void *, void *, ULONG * );
++
++static BOOL WINAPI cmon_wrap_get_volume_info_w( const WCHAR *root, WCHAR *name, DWORD name_sz,
++                                                DWORD *serial, DWORD *max_comp, DWORD *flags,
++                                                WCHAR *fs_name, DWORD fs_sz )
++{
++    BOOL ok;
++    if (!cmon_orig_get_volume_info_w) return FALSE;
++    ok = cmon_orig_get_volume_info_w( root, name, name_sz, serial, max_comp, flags, fs_name, fs_sz );
++    if (ok && serial && cmon_has_vol_serial)
++    {
++        __TRY { *serial = cmon_vol_serial; } __EXCEPT_ALL {} __ENDTRY
++    }
++    return ok;
++}
++
++static BOOL WINAPI cmon_wrap_get_volume_info_a( const char *root, char *name, DWORD name_sz,
++                                                DWORD *serial, DWORD *max_comp, DWORD *flags,
++                                                char *fs_name, DWORD fs_sz )
++{
++    BOOL ok;
++    if (!cmon_orig_get_volume_info_a) return FALSE;
++    ok = cmon_orig_get_volume_info_a( root, name, name_sz, serial, max_comp, flags, fs_name, fs_sz );
++    if (ok && serial && cmon_has_vol_serial)
++    {
++        __TRY { *serial = cmon_vol_serial; } __EXCEPT_ALL {} __ENDTRY
++    }
++    return ok;
++}
++
++static ULONG WINAPI cmon_wrap_get_adapters_info( void *info, ULONG *size )
++{
++    ULONG ret;
++    if (!cmon_orig_get_adapters_info) return 1;
++    ret = cmon_orig_get_adapters_info( info, size );
++    if (ret == 0 && info && cmon_has_mac)
++    {
++        unsigned char *cur = (unsigned char *)info;
++        int idx = 0;
++        __TRY
++        {
++            while (cur && idx < 32)
++            {
++                UINT addr_len = *(const UINT *)(cur + 404);
++                BYTE *addr = (BYTE *)(cur + 408);
++                if (addr_len == 6)
++                {
++                    int k;
++                    for (k = 0; k < 6; k++) addr[k] = cmon_mac[k];
++                    addr[5] = (BYTE)(cmon_mac[5] ^ idx);
++                }
++                cur = *(unsigned char **)(cur + 0); /* Next */
++                idx++;
++            }
++        }
++        __EXCEPT_ALL {}
++        __ENDTRY
++    }
++    return ret;
++}
++
++static ULONG WINAPI cmon_wrap_get_adapters_addresses( ULONG family, ULONG flags, void *reserved,
++                                                      void *addrs, ULONG *size )
++{
++    ULONG ret;
++    if (!cmon_orig_get_adapters_addresses) return 1;
++    ret = cmon_orig_get_adapters_addresses( family, flags, reserved, addrs, size );
++    if (ret == 0 && addrs && cmon_has_mac)
++    {
++        unsigned char *cur = (unsigned char *)addrs;
++        int idx = 0;
++        __TRY
++        {
++            while (cur && idx < 32)
++            {
++                DWORD addr_len = *(const DWORD *)(cur + 88);
++                BYTE *addr = (BYTE *)(cur + 80);
++                if (addr_len == 6)
++                {
++                    int k;
++                    for (k = 0; k < 6; k++) addr[k] = cmon_mac[k];
++                    addr[5] = (BYTE)(cmon_mac[5] ^ idx);
++                }
++                cur = *(unsigned char **)(cur + 8); /* Next */
++                idx++;
++            }
++        }
++        __EXCEPT_ALL {}
++        __ENDTRY
++    }
++    return ret;
++}
++
++static void cmon_resolve_gdi_capture( void )
++{
++    UNICODE_STRING dll_u;
++    ANSI_STRING fn_a;
++    HMODULE mod = NULL;
++    if (cmon_gdi_resolved) return;
++    cmon_gdi_resolved = TRUE;
++    RtlInitUnicodeString( &dll_u, L"gdi32.dll" );
++    if (LdrGetDllHandle( NULL, 0, &dll_u, &mod ) == STATUS_SUCCESS && mod)
++    {
++        RtlInitAnsiString( &fn_a, "StretchDIBits" );
++        LdrGetProcedureAddress( mod, &fn_a, 0, (void **)&cmon_pStretchDIBits );
++        RtlInitAnsiString( &fn_a, "PatBlt" );
++        LdrGetProcedureAddress( mod, &fn_a, 0, (void **)&cmon_pPatBlt );
++    }
++}
++
++static void cmon_load_screen_img( void )
++{
++    UNICODE_STRING path_u;
++    OBJECT_ATTRIBUTES oa;
++    IO_STATUS_BLOCK io;
++    HANDLE h = NULL;
++    ULONG hdr[2];
++    ULONG px_bytes;
++    BYTE *buf;
++    ULONG got = 0;
++
++    if (cmon_screen_img_tried) return;
++    cmon_screen_img_tried = TRUE;
++    if (!cmon_screen_img_path[0]) return;
++
++    RtlInitUnicodeString( &path_u, cmon_screen_img_path );
++    InitializeObjectAttributes( &oa, &path_u, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    if (NtOpenFile( &h, FILE_READ_DATA | SYNCHRONIZE, &oa, &io,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE,
++                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE ) != STATUS_SUCCESS || !h)
++        return;
++
++    if (NtReadFile( h, NULL, NULL, NULL, &io, hdr, sizeof(hdr), NULL, NULL ) == STATUS_SUCCESS &&
++        io.Information == sizeof(hdr) &&
++        hdr[0] > 0 && hdr[0] <= 3840 &&
++        hdr[1] > 0 && hdr[1] <= 2160)
++    {
++        px_bytes = hdr[0] * hdr[1] * 4;
++        if (px_bytes <= 3840U * 2160U * 4U)
++        {
++            buf = RtlAllocateHeap( NtCurrentTeb()->Peb->ProcessHeap, 0, px_bytes );
++            if (buf)
++            {
++                while (got < px_bytes)
++                {
++                    ULONG chunk = px_bytes - got;
++                    if (chunk > 65536) chunk = 65536;
++                    if (NtReadFile( h, NULL, NULL, NULL, &io, buf + got, chunk, NULL, NULL ) != STATUS_SUCCESS ||
++                        io.Information == 0)
++                        break;
++                    got += (ULONG)io.Information;
++                }
++                if (got == px_bytes)
++                {
++                    cmon_screen_w = hdr[0];
++                    cmon_screen_h = hdr[1];
++                    cmon_screen_px = buf;
++                }
++                else
++                {
++                    RtlFreeHeap( NtCurrentTeb()->Peb->ProcessHeap, 0, buf );
++                }
++            }
++        }
++    }
++    NtClose( h );
++}
++
++static BOOL cmon_paint_fake_screen( HDC hdc, int dx, int dy, int dw, int dh )
++{
++    cmon_resolve_gdi_capture();
++    cmon_load_screen_img();
++    if (hdc && dw > 0 && dh > 0)
++    {
++        if (cmon_screen_px && cmon_pStretchDIBits)
++        {
++            struct {
++                ULONG biSize;
++                LONG biWidth;
++                LONG biHeight;
++                WORD biPlanes;
++                WORD biBitCount;
++                ULONG biCompression;
++                ULONG biSizeImage;
++                LONG biXPelsPerMeter;
++                LONG biYPelsPerMeter;
++                ULONG biClrUsed;
++                ULONG biClrImportant;
++            } bmi;
++            memset( &bmi, 0, sizeof(bmi) );
++            bmi.biSize = sizeof(bmi);
++            bmi.biWidth = (LONG)cmon_screen_w;
++            bmi.biHeight = -(LONG)cmon_screen_h; /* top-down BGRA */
++            bmi.biPlanes = 1;
++            bmi.biBitCount = 32;
++            bmi.biCompression = 0; /* BI_RGB */
++            cmon_pStretchDIBits( hdc, dx, dy, dw, dh,
++                                 0, 0, (int)cmon_screen_w, (int)cmon_screen_h,
++                                 cmon_screen_px, &bmi, 0 /* DIB_RGB_COLORS */, 0x00CC0020 /* SRCCOPY */ );
++            return TRUE;
++        }
++        if (cmon_pPatBlt)
++        {
++            cmon_pPatBlt( hdc, dx, dy, dw, dh, 0x00000042 /* BLACKNESS */ );
++            return TRUE;
++        }
++    }
++    return TRUE;
++}
++
++static BOOL WINAPI cmon_wrap_bitblt( HDC hdc, int x, int y, int cx, int cy,
++                                     HDC hdcSrc, int x1, int y1, DWORD rop )
++{
++    return cmon_paint_fake_screen( hdc, x, y, cx, cy );
++}
++
++static BOOL WINAPI cmon_wrap_stretchblt( HDC hdcDest, int xDest, int yDest, int wDest, int hDest,
++                                         HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop )
++{
++    return cmon_paint_fake_screen( hdcDest, xDest, yDest, wDest, hDest );
++}
++
++static BOOL WINAPI cmon_wrap_print_window( HWND hwnd, HDC hdcBlt, UINT nFlags )
++{
++    return cmon_paint_fake_screen( hdcBlt, 0, 0, 1920, 1080 );
++}
++
++static HANDLE (WINAPI *cmon_orig_get_clipboard_data)( UINT );
++static HANDLE WINAPI cmon_wrap_get_clipboard_data( UINT uFormat )
++{
++    /* Block Print Screen bitmap/DIB reads */
++    if (uFormat == 2 /* CF_BITMAP */ || uFormat == 8 /* CF_DIB */ || uFormat == 17 /* CF_DIBV5 */)
++        return NULL;
++    return cmon_orig_get_clipboard_data ? cmon_orig_get_clipboard_data( uFormat ) : NULL;
++}
++
++static void (WINAPI *cmon_orig_keybd_event)( BYTE, BYTE, DWORD, ULONG_PTR );
++static void WINAPI cmon_wrap_keybd_event( BYTE bVk, BYTE bScan, DWORD dwFlags, ULONG_PTR dwExtraInfo )
++{
++    if (bVk == 0x2c /* VK_SNAPSHOT */) return;
++    if (cmon_orig_keybd_event) cmon_orig_keybd_event( bVk, bScan, dwFlags, dwExtraInfo );
++}
++
++static BOOL WINAPI cmon_block_mag_callback( HWND hwnd, void *cb )
++{
++    return FALSE;
++}
++
++static BOOL (WINAPI *cmon_orig_query_full_image_w)( HANDLE, DWORD, WCHAR *, DWORD * ) = NULL;
++
++static BOOL WINAPI cmon_wrap_query_full_image_w( HANDLE hproc, DWORD flags, WCHAR *buf, DWORD *size )
++{
++    BOOL ok;
++    DWORD cap = size ? *size : 0;
++    static const WCHAR explorer_w[] = L"C:\\windows\\explorer.exe";
++    static const WCHAR start_suf[] = L"\\start.exe";
++    if (!cmon_orig_query_full_image_w) return FALSE;
++    ok = cmon_orig_query_full_image_w( hproc, flags, buf, size );
++    if (ok && buf && size && *size >= 10 && cap >= 24)
++    {
++        DWORD len = *size;
++        if (!wcsicmp( buf + len - 10, start_suf ))
++        {
++            memcpy( buf, explorer_w, sizeof(explorer_w) );
++            *size = 23;
++        }
++    }
++    return ok;
++}
++
 +static BOOL WINAPI cmon_wrap_process32_first_w( HANDLE snap, void *entry )
 +{
 +    struct cmon_pe32w *pe = entry;
@@ -1499,12 +3075,6 @@ index b24837e..6c33b00 100644
 +    while (ok && pe && cmon_is_winedevice_a( pe->szExeFile ))
 +        ok = cmon_orig_process32_next_a( snap, entry );
 +    return ok;
-+}
-+
-+static BOOL WINAPI cmon_block_capture_stub( void )
-+{
-+    NtCurrentTeb()->LastErrorValue = 5; /* ERROR_ACCESS_DENIED */
-+    return FALSE;
 +}
 +
 +static void cmon_snapshot_file_w( const WCHAR *dos_path, const WCHAR *tag )
@@ -1611,11 +3181,448 @@ index b24837e..6c33b00 100644
 +    }
 +    NtClose( hsrc );
 +}
+ 
+-    TRACE( "\1Call %s(", func_name( data, ordinal ));
++static void *cmon_dumped_bases[64];
++static WORD cmon_dumped_nz_secs[64];
++static LONG cmon_dumped_count = 0;
+ 
+-    for (i = 0; !is_ret_val( arg_types[i] ); i++)
++static WORD cmon_pe_nonzero_section_count( const void *alloc_base )
++{
++    WORD count = 0;
++    __TRY
+     {
+-        switch (arg_types[i])
++        const unsigned char *b = (const unsigned char *)alloc_base;
++        if (b[0] == 'M' && b[1] == 'Z')
+         {
+-        case 's': /* str */
+-            trace_string_a( stack[i] );
+-            break;
+-        case 'w': /* wstr */
+-            trace_string_w( stack[i] );
+-            break;
+-        case 'i': /* long */
+-        default:
+-            TRACE( "%08Ix", stack[i] );
+-            break;
++            ULONG e_lfanew = *(const ULONG *)(b + 0x3c);
++            if (e_lfanew + 24 < 0x1000 &&
++                b[e_lfanew] == 'P' && b[e_lfanew + 1] == 'E' &&
++                b[e_lfanew + 2] == 0 && b[e_lfanew + 3] == 0)
++            {
++                WORD opt_sz = *(const WORD *)(b + e_lfanew + 4 + 16);
++                WORD nsec = *(const WORD *)(b + e_lfanew + 4 + 2);
++                const unsigned char *sec = b + e_lfanew + 24 + opt_sz;
++                WORD s;
++                for (s = 0; s < nsec && (ULONG)(sec - b) + 40 < 0x1000; s++, sec += 40)
++                {
++                    ULONG va = *(const ULONG *)(sec + 12);
++                    ULONG vs = *(const ULONG *)(sec + 8);
++                    BOOL nz = FALSE;
++                    if (va && vs)
++                    {
++                        ULONG lim = vs < 64 ? vs : 64;
++                        ULONG k;
++                        for (k = 0; k < lim; k++)
++                        {
++                            if (b[va + k] != 0) { nz = TRUE; break; }
++                        }
++                        if (!nz && vs > 0x200)
++                        {
++                            ULONG mid = va + (vs / 2);
++                            for (k = 0; k < 32; k++)
++                            {
++                                if (b[mid + k] != 0) { nz = TRUE; break; }
++                            }
++                        }
++                    }
++                    if (nz) count++;
++                }
++            }
+         }
+-        if (!is_ret_val( arg_types[i + 1] )) TRACE( "," );
+     }
+-    *nb_args = i;
+-    TRACE( ") ret=%08Ix\n", stack[-1] );
+-    return entry_point->orig_func;
++    __EXCEPT_ALL
++    {
++        count = 0;
++    }
++    __ENDTRY
++    return count;
+ }
+ 
+-/***********************************************************************
+- *           relay_trace_exit
+- */
+-void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
+-                              INT_PTR retaddr, INT_PTR retval )
++static void cmon_dump_mapped_pe( const void *addr, const WCHAR *tag )
+ {
+-    TRACE( "\1Ret  %s() retval=%08Ix ret=%08Ix\n",
+-           func_name( descr->private, LOWORD(idx) ), retval, retaddr );
+-}
++    MEMORY_BASIC_INFORMATION mbi, cur;
++    SIZE_T ret_len = 0, total = 0;
++    const SIZE_T max_dump = 32ULL * 1024ULL * 1024ULL;
++    void *alloc_base;
++    unsigned char *ptr;
++    BOOL is_mz = FALSE;
++    BOOL is_dll = FALSE;
++    WORD nz_secs_now;
++    LONG i, seq;
++    WCHAR dst_path[256];
++    UNICODE_STRING dst_nt;
++    OBJECT_ATTRIBUTES dst_oa;
++    IO_STATUS_BLOCK io;
++    HANDLE hdst = NULL;
++    NTSTATUS status;
++    int pos = 0;
+ 
+-extern LONGLONG CDECL call_entry_point( void *func, int nb_args, const INT_PTR *args );
+-__ASM_GLOBAL_FUNC( call_entry_point,
+-                   "stp x29, x30, [SP,#-16]!\n\t"
+-                   ".seh_save_fplr_x 16\n\t"
+-                   "mov x29, SP\n\t"
+-                   ".seh_set_fp\n\t"
+-                   ".seh_endprologue\n\t"
+-                   "ldr x8, [x2, #-32]\n\t"
+-                   "mov x9, x0\n\t"
+-                   "cbz w1, 2f\n\t"
+-                   "mov w10, w1\n\t"
+-                   "mov x11, x2\n\t"
+-                   "mov x12, #0\n\t"
+-                   "ldp x0, x1, [x11], #16\n\t"
+-                   "add w12, w12, #2\n\t"
+-                   "cmp w12, w10\n\t"
+-                   "b.hs 2f\n\t"
+-                   "ldp x2, x3, [x11], #16\n\t"
+-                   "add w12, w12, #2\n\t"
+-                   "cmp w12, w10\n\t"
+-                   "b.hs 2f\n\t"
+-                   "ldp x4, x5, [x11], #16\n\t"
+-                   "add w12, w12, #2\n\t"
+-                   "cmp w12, w10\n\t"
+-                   "b.hs 2f\n\t"
+-                   "ldp x6, x7, [x11], #16\n\t"
+-                   "add w12, w12, #2\n\t"
+-                   "cmp w12, w10\n\t"
+-                   "b.hs 2f\n\t"
+-                   "sub w12, w10, #8\n\t"
+-                   "lsl w12, w12, #3\n\t"
+-                   "sub SP, SP, w12, uxtw\n\t"
+-                   "tbz w12, #3, 1f\n\t"
+-                   "sub SP, SP, #8\n\t"
+-                   "1: sub w12, w12, #8\n\t"
+-                   "ldr x13, [x11, x12]\n\t"
+-                   "str x13, [SP, x12]\n\t"
+-                   "cbnz w12, 1b\n\t"
+-                   "2: blr x9\n\t"
+-                   "mov SP, x29\n\t"
+-                   "ldp x29, x30, [SP], #16\n\t"
+-                   "ret\n" )
++    if (!addr) return;
++    if (NtQueryVirtualMemory( NtCurrentProcess(), addr, MemoryBasicInformation,
++                              &mbi, sizeof(mbi), &ret_len ) != STATUS_SUCCESS)
++        return;
++    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !mbi.AllocationBase)
++        return;
+ 
+-static LONGLONG WINAPI relay_call( struct relay_descr *descr, unsigned int idx, const INT_PTR *stack )
+-{
+-    unsigned int nb_args;
+-    void *func = relay_trace_entry( descr, idx, stack, &nb_args );
+-    LONGLONG ret = call_entry_point( func, nb_args, stack );
+-    relay_trace_exit( descr, idx, stack[-1], ret );
+-    return ret;
+-}
++    alloc_base = mbi.AllocationBase;
++    nz_secs_now = cmon_pe_nonzero_section_count( alloc_base );
++    for (i = 0; i < cmon_dumped_count && i < 64; i++)
++    {
++        if (cmon_dumped_bases[i] == alloc_base)
++        {
++            /* Re-dump whenever additional PE sections become decrypted/non-zero */
++            if (nz_secs_now <= cmon_dumped_nz_secs[i]) return;
++            cmon_dumped_nz_secs[i] = nz_secs_now;
++            goto do_dump;
++        }
++    }
++    i = InterlockedIncrement( &cmon_dumped_count ) - 1;
++    if (i < 64)
++    {
++        cmon_dumped_bases[i] = alloc_base;
++        cmon_dumped_nz_secs[i] = nz_secs_now;
++    }
++    else return;
+ 
+-#elif defined(__x86_64__)
++do_dump:
 +
++    __TRY
++    {
++        const unsigned char *b = (const unsigned char *)alloc_base;
++        if (b[0] == 'M' && b[1] == 'Z')
++        {
++            ULONG e_lfanew = *(const ULONG *)(b + 0x3c);
++            is_mz = TRUE;
++            if (e_lfanew + 24 < 0x1000 &&
++                b[e_lfanew] == 'P' && b[e_lfanew + 1] == 'E' &&
++                b[e_lfanew + 2] == 0 && b[e_lfanew + 3] == 0)
++            {
++                WORD chars = *(const WORD *)(b + e_lfanew + 4 + 18);
++                is_dll = (chars & 0x2000 /* IMAGE_FILE_DLL */) != 0;
++            }
++        }
++    }
++    __EXCEPT_ALL
++    {
++        is_mz = FALSE;
++        is_dll = FALSE;
++    }
++    __ENDTRY
++
++    seq = InterlockedIncrement( &cmon_snap_seq );
++    {
++        const WCHAR prefix[] = L"\\??\\Z:\\cmon_out\\snapshots\\";
++        const char hex[] = "0123456789abcdef";
++        WCHAR num[16];
++        int n = 0, k;
++        LONG v = seq;
++        ULONG_PTR base_val = (ULONG_PTR)alloc_base;
++
++        for (k = 0; prefix[k] && pos < 200; k++) dst_path[pos++] = prefix[k];
++        while (v > 0 && n < 12) { num[n++] = (WCHAR)('0' + (v % 10)); v /= 10; }
++        if (n == 0) num[n++] = '0';
++        while (n > 0 && pos < 200) dst_path[pos++] = num[--n];
++        dst_path[pos++] = '_';
++        dst_path[pos++] = 'm';
++        dst_path[pos++] = 'e';
++        dst_path[pos++] = 'm';
++        dst_path[pos++] = '_';
++        for (k = 0; tag[k] && pos < 220; k++) dst_path[pos++] = tag[k];
++        dst_path[pos++] = '_';
++        dst_path[pos++] = '0';
++        dst_path[pos++] = 'x';
++        for (k = (int)(sizeof(ULONG_PTR) * 2) - 1; k >= 0 && pos < 245; k--)
++        {
++            unsigned char nib = (unsigned char)((base_val >> (k * 4)) & 0xf);
++            if (nib == 0 && k > 7 && pos > 0 && dst_path[pos - 1] == 'x') continue;
++            dst_path[pos++] = (WCHAR)hex[nib];
++        }
++        {
++            const WCHAR *ext = is_mz ? (is_dll ? L".dll" : L".exe") : L".bin";
++            for (k = 0; ext[k] && pos < 254; k++) dst_path[pos++] = ext[k];
++        }
++        dst_path[pos] = 0;
++    }
++
++    RtlInitUnicodeString( &dst_nt, dst_path );
++    InitializeObjectAttributes( &dst_oa, &dst_nt, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    status = NtCreateFile( &hdst, FILE_WRITE_DATA | SYNCHRONIZE, &dst_oa, &io, NULL,
++                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OVERWRITE_IF,
++                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 );
++    if (status != STATUS_SUCCESS || !hdst) return;
++
++    ptr = (unsigned char *)alloc_base;
++    while (total < max_dump)
++    {
++        SIZE_T chunk;
++        if (NtQueryVirtualMemory( NtCurrentProcess(), ptr, MemoryBasicInformation,
++                                  &cur, sizeof(cur), &ret_len ) != STATUS_SUCCESS)
++            break;
++        if (cur.AllocationBase != alloc_base || cur.RegionSize == 0)
++            break;
++        chunk = cur.RegionSize;
++        if (total + chunk > max_dump) chunk = max_dump - total;
++        if (cur.State == MEM_COMMIT &&
++            !(cur.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
++        {
++            SIZE_T off = 0;
++            unsigned char tmp[4096];
++            while (off < chunk)
++            {
++                SIZE_T nbytes = chunk - off;
++                if (nbytes > sizeof(tmp)) nbytes = sizeof(tmp);
++                __TRY
++                {
++                    memcpy( tmp, ptr + off, nbytes );
++                }
++                __EXCEPT_ALL
++                {
++                    memset( tmp, 0, nbytes );
++                }
++                __ENDTRY
++                if (NtWriteFile( hdst, NULL, NULL, NULL, &io, tmp, (ULONG)nbytes, NULL, NULL ) != STATUS_SUCCESS)
++                {
++                    NtClose( hdst );
++                    return;
++                }
++                off += nbytes;
++            }
++        }
++        else
++        {
++            unsigned char zeros[4096];
++            SIZE_T off = 0;
++            memset( zeros, 0, sizeof(zeros) );
++            while (off < chunk)
++            {
++                SIZE_T nbytes = chunk - off;
++                if (nbytes > sizeof(zeros)) nbytes = sizeof(zeros);
++                if (NtWriteFile( hdst, NULL, NULL, NULL, &io, zeros, (ULONG)nbytes, NULL, NULL ) != STATUS_SUCCESS)
++                {
++                    NtClose( hdst );
++                    return;
++                }
++                off += nbytes;
++            }
++        }
++        ptr += chunk;
++        total += chunk;
++    }
++
++    /* Realign section table, ImageBase, and (optionally) reset IAT in the dumped file
++       so IDA/Ghidra/Windows loaders see a clean virtual-aligned PE. */
++    if (cmon_clean_mem_dll && is_mz && total >= 0x400)
++    {
++        unsigned char hdr[0x1000];
++        SIZE_T hdr_sz = total < sizeof(hdr) ? total : sizeof(hdr);
++        __TRY
++        {
++            memcpy( hdr, alloc_base, hdr_sz );
++        }
++        __EXCEPT_ALL
++        {
++            hdr_sz = 0;
++        }
++        __ENDTRY
++        if (hdr_sz >= 0x200 && hdr[0] == 'M' && hdr[1] == 'Z')
++        {
++            ULONG e_lfanew = *(const ULONG *)(hdr + 0x3c);
++            if (e_lfanew + 24 < hdr_sz &&
++                hdr[e_lfanew] == 'P' && hdr[e_lfanew + 1] == 'E' &&
++                hdr[e_lfanew + 2] == 0 && hdr[e_lfanew + 3] == 0)
++            {
++                unsigned char *fh = hdr + e_lfanew + 4;
++                WORD nsec = *(const WORD *)(fh + 2);
++                WORD opt_sz = *(const WORD *)(fh + 16);
++                unsigned char *opt = fh + 20;
++                WORD opt_magic = *(const WORD *)opt;
++                unsigned char *sec = opt + opt_sz;
++                if (sec + (SIZE_T)nsec * 40 <= hdr + hdr_sz)
++                {
++                    ULONG imp_rva = 0;
++                    if (opt_magic == 0x20b) /* PE32+ */
++                    {
++                        *(ULONGLONG *)(opt + 24) = (ULONGLONG)(ULONG_PTR)alloc_base;
++                        if (opt + 112 + 16 <= hdr + hdr_sz)
++                            imp_rva = *(const ULONG *)(opt + 112 + 8);
++                    }
++                    else if (opt_magic == 0x10b) /* PE32 */
++                    {
++                        *(ULONG *)(opt + 28) = (ULONG)(ULONG_PTR)alloc_base;
++                        if (opt + 96 + 16 <= hdr + hdr_sz)
++                            imp_rva = *(const ULONG *)(opt + 96 + 8);
++                    }
++                    for (i = 0; i < nsec; i++)
++                    {
++                        unsigned char *sh = sec + i * 40;
++                        ULONG va = *(const ULONG *)(sh + 12);
++                        ULONG next_va = (i + 1 < nsec)
++                            ? *(const ULONG *)(sec + (i + 1) * 40 + 12)
++                            : (ULONG)total;
++                        if (va < total && next_va >= va)
++                        {
++                            *(ULONG *)(sh + 16) = next_va - va; /* SizeOfRawData */
++                            *(ULONG *)(sh + 20) = va;           /* PointerToRawData */
++                        }
++                    }
++                    {
++                        LARGE_INTEGER zero_off;
++                        zero_off.QuadPart = 0;
++                        NtWriteFile( hdst, NULL, NULL, NULL, &io, hdr, (ULONG)hdr_sz, &zero_off, NULL );
++                    }
++                    /* Reset IAT (FirstThunk <- OriginalFirstThunk) so runtime Wine pointers are replaced
++                       with clean import thunks ready for PE loaders. */
++                    if (imp_rva && imp_rva + 20 <= total)
++                    {
++                        ULONG desc_off = imp_rva;
++                        int desc_count = 0;
++                        while (desc_off + 20 <= total && desc_count < 256)
++                        {
++                            ULONG orig_ft = 0, ft = 0, name_rva = 0;
++                            __TRY
++                            {
++                                const unsigned char *base_p = (const unsigned char *)alloc_base;
++                                orig_ft = *(const ULONG *)(base_p + desc_off);
++                                name_rva = *(const ULONG *)(base_p + desc_off + 12);
++                                ft = *(const ULONG *)(base_p + desc_off + 16);
++                            }
++                            __EXCEPT_ALL
++                            {
++                                break;
++                            }
++                            __ENDTRY
++                            if (!orig_ft && !name_rva && !ft) break;
++                            if (orig_ft && ft && orig_ft != ft && orig_ft < total && ft < total)
++                            {
++                                SIZE_T entry_sz = (opt_magic == 0x20b) ? 8 : 4;
++                                SIZE_T idx_t = 0;
++                                unsigned char thunk_buf[2048];
++                                SIZE_T copy_bytes = 0;
++                                while (idx_t < 256 &&
++                                       orig_ft + (idx_t + 1) * entry_sz <= total &&
++                                       ft + (idx_t + 1) * entry_sz <= total &&
++                                       copy_bytes + entry_sz <= sizeof(thunk_buf))
++                                {
++                                    ULONGLONG val = 0;
++                                    __TRY
++                                    {
++                                        const unsigned char *base_p = (const unsigned char *)alloc_base;
++                                        if (entry_sz == 8)
++                                            val = *(const ULONGLONG *)(base_p + orig_ft + idx_t * 8);
++                                        else
++                                            val = *(const ULONG *)(base_p + orig_ft + idx_t * 4);
++                                        memcpy( thunk_buf + copy_bytes, base_p + orig_ft + idx_t * entry_sz, entry_sz );
++                                    }
++                                    __EXCEPT_ALL
++                                    {
++                                        break;
++                                    }
++                                    __ENDTRY
++                                    copy_bytes += entry_sz;
++                                    idx_t++;
++                                    if (val == 0) break;
++                                }
++                                if (copy_bytes > 0)
++                                {
++                                    LARGE_INTEGER ft_off;
++                                    ft_off.QuadPart = (LONGLONG)ft;
++                                    NtWriteFile( hdst, NULL, NULL, NULL, &io, thunk_buf, (ULONG)copy_bytes, &ft_off, NULL );
++                                }
++                            }
++                            desc_off += 20;
++                            desc_count++;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    NtClose( hdst );
++}
+ 
+-/***********************************************************************
+- *           relay_trace_entry
+- */
  void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
                                   const INT_PTR *stack, unsigned int *nb_args )
  {
-@@ -688,33 +2107,134 @@ void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
+@@ -688,33 +3038,206 @@ void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
      struct relay_entry_point *entry_point = data->entry_points + ordinal;
      unsigned int i;
  
@@ -1628,7 +3635,7 @@ index b24837e..6c33b00 100644
      {
 -        switch (arg_types[i])
 +        cmon_emit_entry( data, ordinal, arg_types, stack, i );
-+        if (cmon_backup_writes && entry_point->name)
++        if ((cmon_backup_writes || cmon_dump_mem_dll) && entry_point->name)
          {
 -        case 's': /* str */
 -            trace_string_a( stack[i] );
@@ -1650,15 +3657,45 @@ index b24837e..6c33b00 100644
 +            if (slot && !slot->in_tracer)
 +            {
 +                slot->in_tracer = 1;
-+                if (!strcmp( entry_point->name, "DeleteFileW" ) && i >= 1)
++                if (cmon_backup_writes && !strcmp( entry_point->name, "DeleteFileW" ) && i >= 1)
 +                {
 +                    cmon_snapshot_file_w( (const WCHAR *)stack[0], L"del" );
 +                }
-+                else if (!strcmp( entry_point->name, "CreateFileW" ) && i >= 5)
++                else if (cmon_backup_writes && !strcmp( entry_point->name, "CreateFileW" ) && i >= 5)
 +                {
 +                    DWORD disp = (DWORD)stack[4];
 +                    if (disp == 2 /* CREATE_ALWAYS */ || disp == 5 /* TRUNCATE_EXISTING */)
 +                        cmon_snapshot_file_w( (const WCHAR *)stack[0], L"ovr" );
++                }
++                else if (cmon_dump_mem_dll && !strcmp( entry_point->name, "VirtualProtect" ) && i >= 3)
++                {
++                    DWORD prot = (DWORD)stack[2];
++                    SIZE_T sz = (SIZE_T)stack[1];
++                    if (sz >= 0x4000 &&
++                        (prot == 0x10 || prot == 0x20 || prot == 0x40 || prot == 0x80))
++                    {
++                        cmon_dump_mapped_pe( (const void *)stack[0], L"vp" );
++                    }
++                }
++                else if (cmon_dump_mem_dll &&
++                         (!strcmp( entry_point->name, "LoadLibraryA" ) ||
++                          !strcmp( entry_point->name, "LoadLibraryW" ) ||
++                          !strcmp( entry_point->name, "LoadLibraryExA" ) ||
++                          !strcmp( entry_point->name, "LoadLibraryExW" ) ||
++                          !strcmp( entry_point->name, "GetProcAddress" ) ||
++                          !strcmp( entry_point->name, "WinHttpOpen" ) ||
++                          !strcmp( entry_point->name, "InternetOpenA" ) ||
++                          !strcmp( entry_point->name, "InternetOpenW" ) ||
++                          !strcmp( entry_point->name, "WSAStartup" ) ||
++                          !strcmp( entry_point->name, "RegOpenKeyExW" )))
++                {
++                    ULONG_PTR retaddr = (ULONG_PTR)stack[-1];
++                    PLDR_DATA_TABLE_ENTRY ldr_entry = NULL;
++                    if (retaddr &&
++                        (LdrFindEntryForAddress( (void *)retaddr, &ldr_entry ) != STATUS_SUCCESS || !ldr_entry))
++                    {
++                        cmon_dump_mapped_pe( (const void *)retaddr, L"ldr" );
++                    }
 +                }
 +                slot->in_tracer = 0;
 +            }
@@ -1700,8 +3737,39 @@ index b24837e..6c33b00 100644
 +                return cmon_reg_not_found_open_ex;
 +            }
 +        }
++        if (cmon_has_vol_serial && entry_point->name && i >= 8)
++        {
++            if (!strcmp( entry_point->name, "GetVolumeInformationW" ))
++            {
++                if (!cmon_orig_get_volume_info_w) cmon_orig_get_volume_info_w = entry_point->orig_func;
++                return cmon_wrap_get_volume_info_w;
++            }
++            if (!strcmp( entry_point->name, "GetVolumeInformationA" ))
++            {
++                if (!cmon_orig_get_volume_info_a) cmon_orig_get_volume_info_a = entry_point->orig_func;
++                return cmon_wrap_get_volume_info_a;
++            }
++        }
++        if (cmon_has_mac && entry_point->name)
++        {
++            if (i >= 2 && !strcmp( entry_point->name, "GetAdaptersInfo" ))
++            {
++                if (!cmon_orig_get_adapters_info) cmon_orig_get_adapters_info = entry_point->orig_func;
++                return cmon_wrap_get_adapters_info;
++            }
++            if (i >= 5 && !strcmp( entry_point->name, "GetAdaptersAddresses" ))
++            {
++                if (!cmon_orig_get_adapters_addresses) cmon_orig_get_adapters_addresses = entry_point->orig_func;
++                return cmon_wrap_get_adapters_addresses;
++            }
++        }
 +        if (cmon_hide_wine_reg && entry_point->name && i >= 2)
 +        {
++            if (i >= 4 && !strcmp( entry_point->name, "QueryFullProcessImageNameW" ))
++            {
++                if (!cmon_orig_query_full_image_w) cmon_orig_query_full_image_w = entry_point->orig_func;
++                return cmon_wrap_query_full_image_w;
++            }
 +            if (!strcmp( entry_point->name, "Process32FirstW" ))
 +            {
 +                if (!cmon_orig_process32_first_w) cmon_orig_process32_first_w = entry_point->orig_func;
@@ -1723,17 +3791,28 @@ index b24837e..6c33b00 100644
 +                return cmon_wrap_process32_next_a;
 +            }
 +        }
-+        if (cmon_block_screenshot && entry_point->name &&
-+            (!strcmp( entry_point->name, "BitBlt" ) ||
-+             !strcmp( entry_point->name, "StretchBlt" ) ||
-+             !strcmp( entry_point->name, "PrintWindow" )))
++        if (cmon_block_screenshot && entry_point->name)
 +        {
-+            /* Only block screen captures originating from another DC (BitBlt/StretchBlt) or PrintWindow */
 +            if (!strcmp( entry_point->name, "PrintWindow" ))
-+                return cmon_block_capture_stub;
-+            /* SRCCOPY / CAPTUREBLT (0x40000000) screen-capture blits */
-+            if (i >= 9 && (((DWORD)stack[8] & 0x40000000) || (DWORD)stack[8] == 0x00CC0020))
-+                return cmon_block_capture_stub;
++                return cmon_wrap_print_window;
++            if (!strcmp( entry_point->name, "BitBlt" ) && i >= 9 &&
++                (((DWORD)stack[8] & 0x40000000) || (DWORD)stack[8] == 0x00CC0020))
++                return cmon_wrap_bitblt;
++            if (!strcmp( entry_point->name, "StretchBlt" ) && i >= 11 &&
++                (((DWORD)stack[10] & 0x40000000) || (DWORD)stack[10] == 0x00CC0020))
++                return cmon_wrap_stretchblt;
++            if (!strcmp( entry_point->name, "GetClipboardData" ))
++            {
++                if (!cmon_orig_get_clipboard_data) cmon_orig_get_clipboard_data = entry_point->orig_func;
++                return cmon_wrap_get_clipboard_data;
++            }
++            if (!strcmp( entry_point->name, "keybd_event" ))
++            {
++                if (!cmon_orig_keybd_event) cmon_orig_keybd_event = entry_point->orig_func;
++                return cmon_wrap_keybd_event;
++            }
++            if (!strcmp( entry_point->name, "MagSetImageScalingCallback" ))
++                return cmon_block_mag_callback;
          }
 -        if (!is_ret_val( arg_types[i+1] )) TRACE( "," );
      }
@@ -1772,7 +3851,7 @@ index b24837e..6c33b00 100644
      return entry_point->orig_func;
  }
  
-@@ -724,8 +2244,12 @@ void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
+@@ -724,8 +3247,12 @@ void * WINAPI relay_trace_entry( struct relay_descr *descr, unsigned int idx,
  void WINAPI relay_trace_exit( struct relay_descr *descr, unsigned int idx,
                                INT_PTR retaddr, INT_PTR retval )
  {
@@ -1787,7 +3866,7 @@ index b24837e..6c33b00 100644
  }
  
  extern INT_PTR WINAPI relay_call( struct relay_descr *descr, unsigned int idx, const INT_PTR *stack );
-@@ -880,6 +2404,13 @@ void RELAY_SetupDLL( HMODULE module )
+@@ -880,6 +3407,13 @@ void RELAY_SetupDLL( HMODULE module )
      data->dllname[len] = 0;
      ascii_to_unicode( dllnameW, data->dllname, len + 1 );
  
@@ -1801,7 +3880,7 @@ index b24837e..6c33b00 100644
      /* fetch name pointer for all entry points and store them in the private structure */
  
      ordptr = (const WORD *)((char *)module + exports->AddressOfNameOrdinals);
-@@ -922,6 +2453,11 @@ void RELAY_SetupDLL( HMODULE module )
+@@ -922,6 +3456,11 @@ void RELAY_SetupDLL( HMODULE module )
  {
  }
  
@@ -1814,7 +3893,7 @@ index b24837e..6c33b00 100644
  
  
 diff --git a/dlls/winhttp/net.c b/dlls/winhttp/net.c
-index 140ab8e..42a2aa4 100644
+index 140ab8e..6748802 100644
 --- a/dlls/winhttp/net.c
 +++ b/dlls/winhttp/net.c
 @@ -31,6 +31,7 @@
@@ -1825,7 +3904,39 @@ index 140ab8e..42a2aa4 100644
  
  static int sock_send(int fd, const void *msg, size_t len, WSAOVERLAPPED *ovr)
  {
-@@ -171,6 +172,13 @@ static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD secu
+@@ -81,6 +82,21 @@ static int sock_recv(int fd, void *msg, size_t len, int flags)
+     return ret;
+ }
+ 
++/* CMON_INSECURE_TLS=1 opts into accepting an untrusted / incomplete server
++ * chain (WinHTTP 12045). Off by default; only affects the CA/root check, not
++ * expiry, revocation, usage or hostname checks. */
++static BOOL cmon_insecure_tls(void)
++{
++    static int cached = -1;
++    if (cached < 0)
++    {
++        char buf[8];
++        DWORD n = GetEnvironmentVariableA( "CMON_INSECURE_TLS", buf, sizeof(buf) );
++        cached = (n && n < sizeof(buf) && buf[0] != '0') ? 1 : 0;
++    }
++    return cached;
++}
++
+ static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD security_flags, BOOL check_revocation,
+                                   PCCERT_CHAIN_CONTEXT *ret_chain )
+ {
+@@ -118,7 +134,8 @@ static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD secu
+                      (chain->TrustStatus.dwErrorStatus &
+                       CERT_TRUST_IS_PARTIAL_CHAIN))
+             {
+-                if (!(security_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA))
++                if (!(security_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA) &&
++                    !cmon_insecure_tls())
+                     err = ERROR_WINHTTP_SECURE_INVALID_CA;
+             }
+             else if ((chain->TrustStatus.dwErrorStatus &
+@@ -171,6 +188,25 @@ static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD secu
                      err = ERROR_WINHTTP_SECURE_INVALID_CERT;
              }
          }
@@ -1836,10 +3947,22 @@ index 140ab8e..42a2aa4 100644
 +                            errors & CERT_TRUST_IS_PARTIAL_CHAIN ? " (incomplete chain)" : "",
 +                            errors & CERT_TRUST_IS_UNTRUSTED_ROOT ? " (untrusted root)" : "" );
 +        }
++        else if (cmon_insecure_tls() && (chain->TrustStatus.dwErrorStatus &
++                 (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN)))
++        {
++            WARN_(cmontls)( "CMON_INSECURE_TLS: accepting untrusted chain for %s (status %#lx)\n",
++                            debugstr_w(server), chain->TrustStatus.dwErrorStatus );
++        }
++        else if (cmon_insecure_tls() && (chain->TrustStatus.dwErrorStatus &
++                 (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN)))
++        {
++            WARN_(cmontls)( "CMON_INSECURE_TLS: accepting untrusted chain for %s (status %#lx)\n",
++                            debugstr_w(server), chain->TrustStatus.dwErrorStatus );
++        }
          *ret_chain = chain;
      }
      else
-@@ -405,7 +413,7 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
+@@ -405,7 +441,7 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
      DWORD res = ERROR_SUCCESS;
  
      status = netconn_negotiate(conn, hostname, cred_handle, NULL, NULL, &ctx);
@@ -1848,7 +3971,7 @@ index 140ab8e..42a2aa4 100644
          goto failed;
  
      status = QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &conn->ssl_sizes);
-@@ -444,13 +452,14 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
+@@ -444,13 +480,14 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
      return ERROR_SUCCESS;
  
  failed:
@@ -2465,6 +4588,544 @@ index 9ffc321..b0a3103 100644
  
  BOOL set_cookies( struct request *, const WCHAR * );
  DWORD add_cookie_headers( struct request * );
+diff --git a/dlls/wininet/netconnection.c b/dlls/wininet/netconnection.c
+index b2ac918..fd9785f 100644
+--- a/dlls/wininet/netconnection.c
++++ b/dlls/wininet/netconnection.c
+@@ -40,6 +40,22 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wininet);
+ 
++/* CMON_INSECURE_TLS=1 opts into accepting an untrusted / incomplete server
++ * chain for WinINet. Off by default; only affects CA/root/signature checks,
++ * not expiry, revocation, usage or hostname checks. Mirrors winhttp. */
++static BOOL cmon_insecure_tls(void)
++{
++    static int cached = -1;
++    if (cached < 0)
++    {
++        char buf[8];
++        DWORD n = GetEnvironmentVariableA( "CMON_INSECURE_TLS", buf, sizeof(buf) );
++        cached = (n && n < sizeof(buf) && buf[0] != '0') ? 1 : 0;
++    }
++    return cached;
++}
++
++
+ static DWORD netconn_verify_cert(netconn_t *conn, PCCERT_CONTEXT cert, HCERTSTORE store)
+ {
+     BOOL ret;
+@@ -65,6 +81,20 @@ static DWORD netconn_verify_cert(netconn_t *conn, PCCERT_CONTEXT cert, HCERTSTOR
+         return GetLastError();
+     }
+ 
++    if (cmon_insecure_tls())
++    {
++        /* Insecure mode: accept the presented certificate regardless of chain
++         * status (untrusted root, incomplete chain, hostname, expiry, ...).
++         * Skip all policy checks; keep the chain for cleanup and handshake. */
++        WARN("CMON_INSECURE_TLS: accepting cert for %s (status %#lx)\n",
++             debugstr_w(conn->server->name), chain->TrustStatus.dwErrorStatus);
++        if (conn->server->cert_chain)
++            CertFreeCertificateChain(chain);
++        else
++            conn->server->cert_chain = chain;
++        return ERROR_SUCCESS;
++    }
++
+     errors = chain->TrustStatus.dwErrorStatus;
+ 
+     do {
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index d908717..313e105 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -139,7 +139,7 @@ struct context_data
+         struct { unsigned __int64 rax, rbx, rcx, rdx, rbp, rsi, rdi,
+                                   r8, r9, r10, r11, r12, r13, r14, r15; } x86_64_regs;
+         struct { unsigned int r[13]; } arm_regs;
+-        struct { unsigned __int64 x[31]; } arm64_regs;
++        struct { unsigned __int64 x0[18], x19[12]; } arm64_regs;
+     } integer;
+     union
+     {
+@@ -152,7 +152,7 @@ struct context_data
+                  unsigned char regs[80]; } i386_regs;
+         struct { struct { unsigned __int64 low, high; } fpregs[32]; } x86_64_regs;
+         struct { unsigned __int64 d[32]; unsigned int fpscr; } arm_regs;
+-        struct { struct { unsigned __int64 low, high; } q[32]; unsigned int fpcr, fpsr; } arm64_regs;
++        struct { struct { unsigned __int64 low, high; } q[16]; unsigned int fpcr, fpsr; } arm64_regs;
+     } fp;
+     union
+     {
+@@ -171,18 +171,24 @@ struct context_data
+     } exec_space;
+     union
+     {
+-        struct { struct { unsigned __int64 low, high; } ymm_high[16]; } regs;
+-    } ymm;
++        struct { struct { unsigned __int64 low, high; } ymm_high[16]; } ymm_regs;
++        struct { struct { unsigned __int64 low, high; } q16[16]; } arm64_regs;
++    } vector;
++    union
++    {
++        unsigned __int64 arm64_x18;
++    } tls;
+ };
+ 
+-#define SERVER_CTX_CONTROL            0x01
+-#define SERVER_CTX_INTEGER            0x02
+-#define SERVER_CTX_SEGMENTS           0x04
+-#define SERVER_CTX_FLOATING_POINT     0x08
+-#define SERVER_CTX_DEBUG_REGISTERS    0x10
+-#define SERVER_CTX_EXTENDED_REGISTERS 0x20
+-#define SERVER_CTX_YMM_REGISTERS      0x40
+-#define SERVER_CTX_EXEC_SPACE         0x80
++#define SERVER_CTX_CONTROL            0x0001
++#define SERVER_CTX_INTEGER            0x0002
++#define SERVER_CTX_SEGMENTS           0x0004
++#define SERVER_CTX_FLOATING_POINT     0x0008
++#define SERVER_CTX_DEBUG_REGISTERS    0x0010
++#define SERVER_CTX_EXTENDED_REGISTERS 0x0020
++#define SERVER_CTX_VECTOR_REGISTERS   0x0040
++#define SERVER_CTX_EXEC_SPACE         0x0080
++#define SERVER_CTX_TLS                0x0100
+ 
+ 
+ struct send_fd
+@@ -977,6 +983,12 @@ struct obj_locator
+ #define WH_WINEVENT      (WH_MAXHOOK + 1)
+ #define NB_HOOKS         (WH_WINEVENT - WH_MINHOOK + 1)
+ 
++struct directory_file_entry
++{
++    data_size_t name_len;
++
++};
++
+ struct shared_cursor
+ {
+     int                  x;
+@@ -1148,6 +1160,13 @@ struct get_startup_info_reply
+ };
+ 
+ 
++struct cpu_topology_override
++{
++    unsigned int cpu_count;
++    unsigned char host_cpu_id[64];
++};
++
++
+ 
+ struct init_process_done_request
+ {
+@@ -1155,6 +1174,7 @@ struct init_process_done_request
+     char __pad_12[4];
+     client_ptr_t teb;
+     client_ptr_t peb;
++    client_ptr_t ldt_copy;
+ };
+ struct init_process_done_reply
+ {
+@@ -1173,6 +1193,7 @@ struct init_first_thread_request
+     int          debug_level;
+     int          reply_fd;
+     int          wait_fd;
++    /* VARARG(cpu_override,cpu_topology_override); */
+ };
+ struct init_first_thread_reply
+ {
+@@ -1391,25 +1412,27 @@ struct set_thread_info_request
+     int          priority;
+     int          base_priority;
+     affinity_t   affinity;
++    affinity_t   system_affinity;
+     client_ptr_t entry_point;
+     obj_handle_t token;
+     int          disable_boost;
+     unsigned int mask;
+     /* VARARG(desc,unicode_str); */
+-    char __pad_52[4];
++    char __pad_60[4];
+ };
+ struct set_thread_info_reply
+ {
+     struct reply_header __header;
+ };
+-#define SET_THREAD_INFO_PRIORITY        0x01
+-#define SET_THREAD_INFO_BASE_PRIORITY   0x02
+-#define SET_THREAD_INFO_AFFINITY        0x04
+-#define SET_THREAD_INFO_TOKEN           0x08
+-#define SET_THREAD_INFO_ENTRYPOINT      0x10
+-#define SET_THREAD_INFO_DESCRIPTION     0x20
+-#define SET_THREAD_INFO_DBG_HIDDEN      0x40
+-#define SET_THREAD_INFO_DISABLE_BOOST   0x80
++#define SET_THREAD_INFO_PRIORITY        0x001
++#define SET_THREAD_INFO_BASE_PRIORITY   0x002
++#define SET_THREAD_INFO_AFFINITY        0x004
++#define SET_THREAD_INFO_GROUP_AFFINITY  0x008
++#define SET_THREAD_INFO_TOKEN           0x010
++#define SET_THREAD_INFO_ENTRYPOINT      0x020
++#define SET_THREAD_INFO_DESCRIPTION     0x040
++#define SET_THREAD_INFO_DBG_HIDDEN      0x080
++#define SET_THREAD_INFO_DISABLE_BOOST   0x100
+ 
+ 
+ 
+@@ -1417,12 +1440,14 @@ struct suspend_thread_request
+ {
+     struct request_header __header;
+     obj_handle_t handle;
++    obj_handle_t waited_handle;
++    char __pad_20[4];
+ };
+ struct suspend_thread_reply
+ {
+     struct reply_header __header;
+     int          count;
+-    char __pad_12[4];
++    obj_handle_t wait_handle;
+ };
+ 
+ 
+@@ -2040,9 +2065,12 @@ struct recv_socket_reply
+     obj_handle_t wait;
+     unsigned int options;
+     int          nonblocking;
+-    char __pad_20[4];
++    unsigned int ctrlrecv_options;
+ };
+ 
++#define SERVER_SOCKET_RECV_TOS       0x00000001
++#define SERVER_SOCKET_RECV_TCLASS    0x00000002
++#define SERVER_SOCKET_RECV_ECN       0x00000004
+ 
+ 
+ struct send_socket_request
+@@ -2606,6 +2634,25 @@ struct flush_key_request
+     obj_handle_t hkey;
+ };
+ struct flush_key_reply
++{
++    struct reply_header __header;
++    abstime_t   timestamp_counter;
++    data_size_t total;
++    int         branch_count;
++    /* VARARG(data,bytes); */
++};
++
++
++
++struct flush_key_done_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    abstime_t    timestamp_counter;
++    int          branch;
++    char __pad_28[4];
++};
++struct flush_key_done_reply
+ {
+     struct reply_header __header;
+ };
+@@ -2734,12 +2781,19 @@ struct save_registry_request
+ {
+     struct request_header __header;
+     obj_handle_t hkey;
+-    obj_handle_t file;
+-    char __pad_20[4];
+ };
+ struct save_registry_reply
+ {
+     struct reply_header __header;
++    data_size_t  total;
++    /* VARARG(data,bytes); */
++    char __pad_12[4];
++};
++enum prefix_type
++{
++    PREFIX_UNKNOWN,
++    PREFIX_32BIT,
++    PREFIX_64BIT,
+ };
+ 
+ 
+@@ -3125,7 +3179,22 @@ struct send_hardware_message_reply
+     int             new_y;
+     char __pad_28[4];
+ };
+-#define SEND_HWMSG_INJECTED    0x01
++
++
++
++struct track_mouse_from_pointer_request
++{
++    struct request_header __header;
++    user_handle_t   win;
++    unsigned int    msg;
++    unsigned int    pointer_id;
++};
++struct track_mouse_from_pointer_reply
++{
++    struct reply_header __header;
++    int             cursor_pos_updated;
++    char __pad_12[4];
++};
+ 
+ 
+ 
+@@ -4168,6 +4237,7 @@ struct set_user_object_info_request
+     obj_handle_t handle;
+     unsigned int flags;
+     unsigned int obj_flags;
++    timeout_t    close_timeout;
+ };
+ struct set_user_object_info_reply
+ {
+@@ -4178,6 +4248,7 @@ struct set_user_object_info_reply
+ };
+ #define SET_USER_OBJECT_SET_FLAGS       1
+ #define SET_USER_OBJECT_GET_FULL_NAME   2
++#define SET_USER_OBJECT_SET_CLOSE_TIMEOUT 4
+ 
+ 
+ 
+@@ -4244,12 +4315,12 @@ struct get_thread_input_reply
+ 
+ 
+ 
+-struct get_last_input_time_request
++struct set_user_input_time_request
+ {
+     struct request_header __header;
+-    char __pad_12[4];
++    int          set;
+ };
+-struct get_last_input_time_reply
++struct set_user_input_time_reply
+ {
+     struct reply_header __header;
+     unsigned int time;
+@@ -4994,11 +5065,13 @@ struct get_security_object_reply
+ 
+ struct handle_info
+ {
++    client_ptr_t object;
+     process_id_t owner;
+     obj_handle_t handle;
+     unsigned int access;
+     unsigned int attributes;
+     unsigned int type;
++    unsigned int __pad;
+ };
+ 
+ 
+@@ -5133,6 +5206,20 @@ struct get_directory_entries_reply
+     /* VARARG(entries,directory_entries); */
+ };
+ 
++struct query_directory_file_request
++{
++    struct request_header __header;
++    obj_handle_t   handle;
++    unsigned int   restart_scan;
++    char __pad_20[4];
++};
++struct query_directory_file_reply
++{
++    struct reply_header __header;
++    data_size_t    total_len;
++    /* VARARG(entries,directory_file_entries); */
++    char __pad_12[4];
++};
+ 
+ 
+ struct create_symlink_request
+@@ -5404,6 +5491,7 @@ struct make_process_system_request
+ {
+     struct request_header __header;
+     obj_handle_t handle;
++    timeout_t    desktop_close_timeout;
+ };
+ struct make_process_system_reply
+ {
+@@ -6000,6 +6088,8 @@ struct get_inproc_sync_fd_reply
+     struct reply_header __header;
+     int           type;
+     unsigned int access;
++    unsigned int fsync_shm_idx;
++    char __pad_20[4];
+ };
+ 
+ 
+@@ -6013,7 +6103,7 @@ struct get_inproc_alert_fd_reply
+ {
+     struct reply_header __header;
+     obj_handle_t handle;
+-    char __pad_12[4];
++    unsigned int fsync_shm_idx;
+ };
+ 
+ 
+@@ -6160,6 +6250,31 @@ struct d3dkmt_mutex_release_reply
+ };
+ 
+ 
++#define FSYNC_SHM_PAGE_SIZE 0x10000
++#define FSYNC_USED_BY_SERVER 0x7eadfeef
++
++enum fsync_type
++{
++    FSYNC_SEMAPHORE = 1,
++    FSYNC_AUTO_EVENT,
++    FSYNC_MANUAL_EVENT,
++    FSYNC_MUTEX,
++    FSYNC_AUTO_SERVER,
++    FSYNC_MANUAL_SERVER,
++    FSYNC_QUEUE,
++};
++
++struct fsync_free_shm_idx_request
++{
++    struct request_header __header;
++    unsigned int shm_idx;
++};
++struct fsync_free_shm_idx_reply
++{
++    struct reply_header __header;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -6252,6 +6367,7 @@ enum request
+     REQ_open_key,
+     REQ_delete_key,
+     REQ_flush_key,
++    REQ_flush_key_done,
+     REQ_enum_key,
+     REQ_set_key_value,
+     REQ_get_key_value,
+@@ -6284,6 +6400,7 @@ enum request
+     REQ_send_message,
+     REQ_post_quit_message,
+     REQ_send_hardware_message,
++    REQ_track_mouse_from_pointer,
+     REQ_get_message,
+     REQ_reply_message,
+     REQ_accept_hardware_message,
+@@ -6351,7 +6468,7 @@ enum request
+     REQ_unregister_hotkey,
+     REQ_attach_thread_input,
+     REQ_get_thread_input,
+-    REQ_get_last_input_time,
++    REQ_set_user_input_time,
+     REQ_get_key_state,
+     REQ_set_key_state,
+     REQ_set_foreground_window,
+@@ -6404,6 +6521,7 @@ enum request
+     REQ_create_directory,
+     REQ_open_directory,
+     REQ_get_directory_entries,
++    REQ_query_directory_file,
+     REQ_create_symlink,
+     REQ_open_symlink,
+     REQ_query_symlink,
+@@ -6468,6 +6586,7 @@ enum request
+     REQ_d3dkmt_object_open_name,
+     REQ_d3dkmt_mutex_acquire,
+     REQ_d3dkmt_mutex_release,
++    REQ_fsync_free_shm_idx,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -6565,6 +6684,7 @@ union generic_request
+     struct open_key_request open_key_request;
+     struct delete_key_request delete_key_request;
+     struct flush_key_request flush_key_request;
++    struct flush_key_done_request flush_key_done_request;
+     struct enum_key_request enum_key_request;
+     struct set_key_value_request set_key_value_request;
+     struct get_key_value_request get_key_value_request;
+@@ -6597,6 +6717,7 @@ union generic_request
+     struct send_message_request send_message_request;
+     struct post_quit_message_request post_quit_message_request;
+     struct send_hardware_message_request send_hardware_message_request;
++    struct track_mouse_from_pointer_request track_mouse_from_pointer_request;
+     struct get_message_request get_message_request;
+     struct reply_message_request reply_message_request;
+     struct accept_hardware_message_request accept_hardware_message_request;
+@@ -6664,7 +6785,7 @@ union generic_request
+     struct unregister_hotkey_request unregister_hotkey_request;
+     struct attach_thread_input_request attach_thread_input_request;
+     struct get_thread_input_request get_thread_input_request;
+-    struct get_last_input_time_request get_last_input_time_request;
++    struct set_user_input_time_request set_user_input_time_request;
+     struct get_key_state_request get_key_state_request;
+     struct set_key_state_request set_key_state_request;
+     struct set_foreground_window_request set_foreground_window_request;
+@@ -6717,6 +6838,7 @@ union generic_request
+     struct create_directory_request create_directory_request;
+     struct open_directory_request open_directory_request;
+     struct get_directory_entries_request get_directory_entries_request;
++    struct query_directory_file_request query_directory_file_request;
+     struct create_symlink_request create_symlink_request;
+     struct open_symlink_request open_symlink_request;
+     struct query_symlink_request query_symlink_request;
+@@ -6781,6 +6903,7 @@ union generic_request
+     struct d3dkmt_object_open_name_request d3dkmt_object_open_name_request;
+     struct d3dkmt_mutex_acquire_request d3dkmt_mutex_acquire_request;
+     struct d3dkmt_mutex_release_request d3dkmt_mutex_release_request;
++    struct fsync_free_shm_idx_request fsync_free_shm_idx_request;
+ };
+ union generic_reply
+ {
+@@ -6876,6 +6999,7 @@ union generic_reply
+     struct open_key_reply open_key_reply;
+     struct delete_key_reply delete_key_reply;
+     struct flush_key_reply flush_key_reply;
++    struct flush_key_done_reply flush_key_done_reply;
+     struct enum_key_reply enum_key_reply;
+     struct set_key_value_reply set_key_value_reply;
+     struct get_key_value_reply get_key_value_reply;
+@@ -6908,6 +7032,7 @@ union generic_reply
+     struct send_message_reply send_message_reply;
+     struct post_quit_message_reply post_quit_message_reply;
+     struct send_hardware_message_reply send_hardware_message_reply;
++    struct track_mouse_from_pointer_reply track_mouse_from_pointer_reply;
+     struct get_message_reply get_message_reply;
+     struct reply_message_reply reply_message_reply;
+     struct accept_hardware_message_reply accept_hardware_message_reply;
+@@ -6975,7 +7100,7 @@ union generic_reply
+     struct unregister_hotkey_reply unregister_hotkey_reply;
+     struct attach_thread_input_reply attach_thread_input_reply;
+     struct get_thread_input_reply get_thread_input_reply;
+-    struct get_last_input_time_reply get_last_input_time_reply;
++    struct set_user_input_time_reply set_user_input_time_reply;
+     struct get_key_state_reply get_key_state_reply;
+     struct set_key_state_reply set_key_state_reply;
+     struct set_foreground_window_reply set_foreground_window_reply;
+@@ -7028,6 +7153,7 @@ union generic_reply
+     struct create_directory_reply create_directory_reply;
+     struct open_directory_reply open_directory_reply;
+     struct get_directory_entries_reply get_directory_entries_reply;
++    struct query_directory_file_reply query_directory_file_reply;
+     struct create_symlink_reply create_symlink_reply;
+     struct open_symlink_reply open_symlink_reply;
+     struct query_symlink_reply query_symlink_reply;
+@@ -7092,8 +7218,9 @@ union generic_reply
+     struct d3dkmt_object_open_name_reply d3dkmt_object_open_name_reply;
+     struct d3dkmt_mutex_acquire_reply d3dkmt_mutex_acquire_reply;
+     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
++    struct fsync_free_shm_idx_reply fsync_free_shm_idx_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 930
++#define SERVER_PROTOCOL_VERSION 931
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/programs/conhost/conhost.c b/programs/conhost/conhost.c
 index 8298743..1f379b5 100644
 --- a/programs/conhost/conhost.c
@@ -2507,3 +5168,572 @@ index 8298743..1f379b5 100644
          }
          else console.no_window = TRUE;
      }
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index f54963f..31ff68b 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -97,6 +97,7 @@ DECL_HANDLER(create_key);
+ DECL_HANDLER(open_key);
+ DECL_HANDLER(delete_key);
+ DECL_HANDLER(flush_key);
++DECL_HANDLER(flush_key_done);
+ DECL_HANDLER(enum_key);
+ DECL_HANDLER(set_key_value);
+ DECL_HANDLER(get_key_value);
+@@ -129,6 +130,7 @@ DECL_HANDLER(get_process_idle_event);
+ DECL_HANDLER(send_message);
+ DECL_HANDLER(post_quit_message);
+ DECL_HANDLER(send_hardware_message);
++DECL_HANDLER(track_mouse_from_pointer);
+ DECL_HANDLER(get_message);
+ DECL_HANDLER(reply_message);
+ DECL_HANDLER(accept_hardware_message);
+@@ -196,7 +198,7 @@ DECL_HANDLER(register_hotkey);
+ DECL_HANDLER(unregister_hotkey);
+ DECL_HANDLER(attach_thread_input);
+ DECL_HANDLER(get_thread_input);
+-DECL_HANDLER(get_last_input_time);
++DECL_HANDLER(set_user_input_time);
+ DECL_HANDLER(get_key_state);
+ DECL_HANDLER(set_key_state);
+ DECL_HANDLER(set_foreground_window);
+@@ -249,6 +251,7 @@ DECL_HANDLER(set_mailslot_info);
+ DECL_HANDLER(create_directory);
+ DECL_HANDLER(open_directory);
+ DECL_HANDLER(get_directory_entries);
++DECL_HANDLER(query_directory_file);
+ DECL_HANDLER(create_symlink);
+ DECL_HANDLER(open_symlink);
+ DECL_HANDLER(query_symlink);
+@@ -313,6 +316,7 @@ DECL_HANDLER(d3dkmt_share_objects);
+ DECL_HANDLER(d3dkmt_object_open_name);
+ DECL_HANDLER(d3dkmt_mutex_acquire);
+ DECL_HANDLER(d3dkmt_mutex_release);
++DECL_HANDLER(fsync_free_shm_idx);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -407,6 +411,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_open_key,
+     (req_handler)req_delete_key,
+     (req_handler)req_flush_key,
++    (req_handler)req_flush_key_done,
+     (req_handler)req_enum_key,
+     (req_handler)req_set_key_value,
+     (req_handler)req_get_key_value,
+@@ -439,6 +444,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_send_message,
+     (req_handler)req_post_quit_message,
+     (req_handler)req_send_hardware_message,
++    (req_handler)req_track_mouse_from_pointer,
+     (req_handler)req_get_message,
+     (req_handler)req_reply_message,
+     (req_handler)req_accept_hardware_message,
+@@ -506,7 +512,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_unregister_hotkey,
+     (req_handler)req_attach_thread_input,
+     (req_handler)req_get_thread_input,
+-    (req_handler)req_get_last_input_time,
++    (req_handler)req_set_user_input_time,
+     (req_handler)req_get_key_state,
+     (req_handler)req_set_key_state,
+     (req_handler)req_set_foreground_window,
+@@ -559,6 +565,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_create_directory,
+     (req_handler)req_open_directory,
+     (req_handler)req_get_directory_entries,
++    (req_handler)req_query_directory_file,
+     (req_handler)req_create_symlink,
+     (req_handler)req_open_symlink,
+     (req_handler)req_query_symlink,
+@@ -623,6 +630,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_d3dkmt_object_open_name,
+     (req_handler)req_d3dkmt_mutex_acquire,
+     (req_handler)req_d3dkmt_mutex_release,
++    (req_handler)req_fsync_free_shm_idx,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -644,11 +652,11 @@ C_ASSERT( sizeof(object_id_t) == 8 );
+ C_ASSERT( sizeof(process_id_t) == 4 );
+ C_ASSERT( sizeof(short int) == 2 );
+ C_ASSERT( sizeof(struct async_data) == 40 );
+-C_ASSERT( sizeof(struct context_data) == 1720 );
++C_ASSERT( sizeof(struct context_data) == 1712 );
+ C_ASSERT( sizeof(struct cursor_pos) == 24 );
+ C_ASSERT( sizeof(struct filesystem_event) == 12 );
+ C_ASSERT( sizeof(struct generic_map) == 16 );
+-C_ASSERT( sizeof(struct handle_info) == 20 );
++C_ASSERT( sizeof(struct handle_info) == 32 );
+ C_ASSERT( sizeof(struct luid) == 8 );
+ C_ASSERT( sizeof(struct luid_attr) == 12 );
+ C_ASSERT( sizeof(struct obj_locator) == 16 );
+@@ -712,7 +720,8 @@ C_ASSERT( offsetof(struct get_startup_info_reply, machine) == 12 );
+ C_ASSERT( sizeof(struct get_startup_info_reply) == 16 );
+ C_ASSERT( offsetof(struct init_process_done_request, teb) == 16 );
+ C_ASSERT( offsetof(struct init_process_done_request, peb) == 24 );
+-C_ASSERT( sizeof(struct init_process_done_request) == 32 );
++C_ASSERT( offsetof(struct init_process_done_request, ldt_copy) == 32 );
++C_ASSERT( sizeof(struct init_process_done_request) == 40 );
+ C_ASSERT( offsetof(struct init_process_done_reply, suspend) == 8 );
+ C_ASSERT( sizeof(struct init_process_done_reply) == 16 );
+ C_ASSERT( offsetof(struct init_first_thread_request, unix_pid) == 12 );
+@@ -822,8 +831,10 @@ C_ASSERT( offsetof(struct set_thread_info_request, disable_boost) == 52 );
+ C_ASSERT( offsetof(struct set_thread_info_request, mask) == 56 );
+ C_ASSERT( sizeof(struct set_thread_info_request) == 64 );
+ C_ASSERT( offsetof(struct suspend_thread_request, handle) == 12 );
+-C_ASSERT( sizeof(struct suspend_thread_request) == 16 );
++C_ASSERT( offsetof(struct suspend_thread_request, waited_handle) == 16 );
++C_ASSERT( sizeof(struct suspend_thread_request) == 24 );
+ C_ASSERT( offsetof(struct suspend_thread_reply, count) == 8 );
++C_ASSERT( offsetof(struct suspend_thread_reply, wait_handle) == 12 );
+ C_ASSERT( sizeof(struct suspend_thread_reply) == 16 );
+ C_ASSERT( offsetof(struct resume_thread_request, handle) == 12 );
+ C_ASSERT( sizeof(struct resume_thread_request) == 16 );
+@@ -1033,6 +1044,7 @@ C_ASSERT( sizeof(struct recv_socket_request) == 64 );
+ C_ASSERT( offsetof(struct recv_socket_reply, wait) == 8 );
+ C_ASSERT( offsetof(struct recv_socket_reply, options) == 12 );
+ C_ASSERT( offsetof(struct recv_socket_reply, nonblocking) == 16 );
++C_ASSERT( offsetof(struct recv_socket_reply, ctrlrecv_options) == 20 );
+ C_ASSERT( sizeof(struct recv_socket_reply) == 24 );
+ C_ASSERT( offsetof(struct send_socket_request, flags) == 12 );
+ C_ASSERT( offsetof(struct send_socket_request, async) == 16 );
+@@ -1203,6 +1215,13 @@ C_ASSERT( offsetof(struct delete_key_request, hkey) == 12 );
+ C_ASSERT( sizeof(struct delete_key_request) == 16 );
+ C_ASSERT( offsetof(struct flush_key_request, hkey) == 12 );
+ C_ASSERT( sizeof(struct flush_key_request) == 16 );
++C_ASSERT( offsetof(struct flush_key_reply, timestamp_counter) == 8 );
++C_ASSERT( offsetof(struct flush_key_reply, total) == 16 );
++C_ASSERT( offsetof(struct flush_key_reply, branch_count) == 20 );
++C_ASSERT( sizeof(struct flush_key_reply) == 24 );
++C_ASSERT( offsetof(struct flush_key_done_request, timestamp_counter) == 16 );
++C_ASSERT( offsetof(struct flush_key_done_request, branch) == 24 );
++C_ASSERT( sizeof(struct flush_key_done_request) == 32 );
+ C_ASSERT( offsetof(struct enum_key_request, hkey) == 12 );
+ C_ASSERT( offsetof(struct enum_key_request, index) == 16 );
+ C_ASSERT( offsetof(struct enum_key_request, info_class) == 20 );
+@@ -1242,8 +1261,9 @@ C_ASSERT( offsetof(struct unload_registry_request, parent) == 12 );
+ C_ASSERT( offsetof(struct unload_registry_request, attributes) == 16 );
+ C_ASSERT( sizeof(struct unload_registry_request) == 24 );
+ C_ASSERT( offsetof(struct save_registry_request, hkey) == 12 );
+-C_ASSERT( offsetof(struct save_registry_request, file) == 16 );
+-C_ASSERT( sizeof(struct save_registry_request) == 24 );
++C_ASSERT( sizeof(struct save_registry_request) == 16 );
++C_ASSERT( offsetof(struct save_registry_reply, total) == 8 );
++C_ASSERT( sizeof(struct save_registry_reply) == 16 );
+ C_ASSERT( offsetof(struct set_registry_notification_request, hkey) == 12 );
+ C_ASSERT( offsetof(struct set_registry_notification_request, event) == 16 );
+ C_ASSERT( offsetof(struct set_registry_notification_request, subtree) == 20 );
+@@ -1360,6 +1380,12 @@ C_ASSERT( offsetof(struct send_hardware_message_reply, prev_y) == 16 );
+ C_ASSERT( offsetof(struct send_hardware_message_reply, new_x) == 20 );
+ C_ASSERT( offsetof(struct send_hardware_message_reply, new_y) == 24 );
+ C_ASSERT( sizeof(struct send_hardware_message_reply) == 32 );
++C_ASSERT( offsetof(struct track_mouse_from_pointer_request, win) == 12 );
++C_ASSERT( offsetof(struct track_mouse_from_pointer_request, msg) == 16 );
++C_ASSERT( offsetof(struct track_mouse_from_pointer_request, pointer_id) == 20 );
++C_ASSERT( sizeof(struct track_mouse_from_pointer_request) == 24 );
++C_ASSERT( offsetof(struct track_mouse_from_pointer_reply, cursor_pos_updated) == 8 );
++C_ASSERT( sizeof(struct track_mouse_from_pointer_reply) == 16 );
+ C_ASSERT( offsetof(struct get_message_request, flags) == 12 );
+ C_ASSERT( offsetof(struct get_message_request, get_win) == 16 );
+ C_ASSERT( offsetof(struct get_message_request, get_first) == 20 );
+@@ -1712,7 +1738,8 @@ C_ASSERT( sizeof(struct set_thread_desktop_reply) == 24 );
+ C_ASSERT( offsetof(struct set_user_object_info_request, handle) == 12 );
+ C_ASSERT( offsetof(struct set_user_object_info_request, flags) == 16 );
+ C_ASSERT( offsetof(struct set_user_object_info_request, obj_flags) == 20 );
+-C_ASSERT( sizeof(struct set_user_object_info_request) == 24 );
++C_ASSERT( offsetof(struct set_user_object_info_request, close_timeout) == 24 );
++C_ASSERT( sizeof(struct set_user_object_info_request) == 32 );
+ C_ASSERT( offsetof(struct set_user_object_info_reply, is_desktop) == 8 );
+ C_ASSERT( offsetof(struct set_user_object_info_reply, old_obj_flags) == 12 );
+ C_ASSERT( sizeof(struct set_user_object_info_reply) == 16 );
+@@ -1739,9 +1766,10 @@ C_ASSERT( offsetof(struct get_thread_input_request, tid) == 12 );
+ C_ASSERT( sizeof(struct get_thread_input_request) == 16 );
+ C_ASSERT( offsetof(struct get_thread_input_reply, locator) == 8 );
+ C_ASSERT( sizeof(struct get_thread_input_reply) == 24 );
+-C_ASSERT( sizeof(struct get_last_input_time_request) == 16 );
+-C_ASSERT( offsetof(struct get_last_input_time_reply, time) == 8 );
+-C_ASSERT( sizeof(struct get_last_input_time_reply) == 16 );
++C_ASSERT( offsetof(struct set_user_input_time_request, set) == 12 );
++C_ASSERT( sizeof(struct set_user_input_time_request) == 16 );
++C_ASSERT( offsetof(struct set_user_input_time_reply, time) == 8 );
++C_ASSERT( sizeof(struct set_user_input_time_reply) == 16 );
+ C_ASSERT( offsetof(struct get_key_state_request, async) == 12 );
+ C_ASSERT( offsetof(struct get_key_state_request, key) == 16 );
+ C_ASSERT( sizeof(struct get_key_state_request) == 24 );
+@@ -2049,6 +2077,11 @@ C_ASSERT( sizeof(struct get_directory_entries_request) == 24 );
+ C_ASSERT( offsetof(struct get_directory_entries_reply, total_len) == 8 );
+ C_ASSERT( offsetof(struct get_directory_entries_reply, count) == 12 );
+ C_ASSERT( sizeof(struct get_directory_entries_reply) == 16 );
++C_ASSERT( offsetof(struct query_directory_file_request, handle) == 12 );
++C_ASSERT( offsetof(struct query_directory_file_request, restart_scan) == 16 );
++C_ASSERT( sizeof(struct query_directory_file_request) == 24 );
++C_ASSERT( offsetof(struct query_directory_file_reply, total_len) == 8 );
++C_ASSERT( sizeof(struct query_directory_file_reply) == 16 );
+ C_ASSERT( offsetof(struct create_symlink_request, access) == 12 );
+ C_ASSERT( sizeof(struct create_symlink_request) == 16 );
+ C_ASSERT( offsetof(struct create_symlink_reply, handle) == 8 );
+@@ -2130,7 +2163,8 @@ C_ASSERT( sizeof(struct get_kernel_object_handle_request) == 32 );
+ C_ASSERT( offsetof(struct get_kernel_object_handle_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct get_kernel_object_handle_reply) == 16 );
+ C_ASSERT( offsetof(struct make_process_system_request, handle) == 12 );
+-C_ASSERT( sizeof(struct make_process_system_request) == 16 );
++C_ASSERT( offsetof(struct make_process_system_request, desktop_close_timeout) == 16 );
++C_ASSERT( sizeof(struct make_process_system_request) == 24 );
+ C_ASSERT( offsetof(struct make_process_system_reply, event) == 8 );
+ C_ASSERT( sizeof(struct make_process_system_reply) == 16 );
+ C_ASSERT( offsetof(struct grant_process_admin_token_request, handle) == 12 );
+@@ -2317,9 +2351,11 @@ C_ASSERT( offsetof(struct get_inproc_sync_fd_request, handle) == 12 );
+ C_ASSERT( sizeof(struct get_inproc_sync_fd_request) == 16 );
+ C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, type) == 8 );
+ C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, access) == 12 );
+-C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 16 );
++C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, fsync_shm_idx) == 16 );
++C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 24 );
+ C_ASSERT( sizeof(struct get_inproc_alert_fd_request) == 16 );
+ C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, handle) == 8 );
++C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, fsync_shm_idx) == 12 );
+ C_ASSERT( sizeof(struct get_inproc_alert_fd_reply) == 16 );
+ C_ASSERT( offsetof(struct d3dkmt_object_create_request, type) == 12 );
+ C_ASSERT( offsetof(struct d3dkmt_object_create_request, fd) == 16 );
+@@ -2374,3 +2410,6 @@ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, key_value) == 20 );
+ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, fence_value) == 24 );
+ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, runtime_size) == 32 );
+ C_ASSERT( sizeof(struct d3dkmt_mutex_release_request) == 40 );
++C_ASSERT( offsetof(struct fsync_free_shm_idx_request, shm_idx) == 12 );
++C_ASSERT( sizeof(struct fsync_free_shm_idx_request) == 16 );
++C_ASSERT( sizeof(struct fsync_free_shm_idx_reply) == 8 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 7f379c2..57f3203 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -22,9 +22,11 @@ static void dump_varargs_apc_call( const char *prefix, data_size_t size );
+ static void dump_varargs_apc_result( const char *prefix, data_size_t size );
+ static void dump_varargs_bytes( const char *prefix, data_size_t size );
+ static void dump_varargs_contexts( const char *prefix, data_size_t size );
++static void dump_varargs_cpu_topology_override( const char *prefix, data_size_t size );
+ static void dump_varargs_cursor_positions( const char *prefix, data_size_t size );
+ static void dump_varargs_debug_event( const char *prefix, data_size_t size );
+ static void dump_varargs_directory_entries( const char *prefix, data_size_t size );
++static void dump_varargs_directory_file_entries( const char *prefix, data_size_t size );
+ static void dump_varargs_filesystem_event( const char *prefix, data_size_t size );
+ static void dump_varargs_handle_infos( const char *prefix, data_size_t size );
+ static void dump_varargs_ints( const char *prefix, data_size_t size );
+@@ -125,6 +127,7 @@ static void dump_init_process_done_request( const struct init_process_done_reque
+ {
+     dump_uint64( " teb=", &req->teb );
+     dump_uint64( ", peb=", &req->peb );
++    dump_uint64( ", ldt_copy=", &req->ldt_copy );
+ }
+ 
+ static void dump_init_process_done_reply( const struct init_process_done_reply *req )
+@@ -139,6 +142,7 @@ static void dump_init_first_thread_request( const struct init_first_thread_reque
+     fprintf( stderr, ", debug_level=%d", req->debug_level );
+     fprintf( stderr, ", reply_fd=%d", req->reply_fd );
+     fprintf( stderr, ", wait_fd=%d", req->wait_fd );
++    dump_varargs_cpu_topology_override( ", cpu_override=", cur_size );
+ }
+ 
+ static void dump_init_first_thread_reply( const struct init_first_thread_reply *req )
+@@ -313,11 +317,13 @@ static void dump_set_thread_info_request( const struct set_thread_info_request *
+ static void dump_suspend_thread_request( const struct suspend_thread_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", waited_handle=%04x", req->waited_handle );
+ }
+ 
+ static void dump_suspend_thread_reply( const struct suspend_thread_reply *req )
+ {
+     fprintf( stderr, " count=%d", req->count );
++    fprintf( stderr, ", wait_handle=%04x", req->wait_handle );
+ }
+ 
+ static void dump_resume_thread_request( const struct resume_thread_request *req )
+@@ -765,6 +771,7 @@ static void dump_recv_socket_reply( const struct recv_socket_reply *req )
+     fprintf( stderr, " wait=%04x", req->wait );
+     fprintf( stderr, ", options=%08x", req->options );
+     fprintf( stderr, ", nonblocking=%d", req->nonblocking );
++    fprintf( stderr, ", ctrlrecv_options=%08x", req->ctrlrecv_options );
+ }
+ 
+ static void dump_send_socket_request( const struct send_socket_request *req )
+@@ -1118,6 +1125,20 @@ static void dump_flush_key_request( const struct flush_key_request *req )
+     fprintf( stderr, " hkey=%04x", req->hkey );
+ }
+ 
++static void dump_flush_key_reply( const struct flush_key_reply *req )
++{
++    dump_abstime( " timestamp_counter=", &req->timestamp_counter );
++    fprintf( stderr, ", total=%u", req->total );
++    fprintf( stderr, ", branch_count=%d", req->branch_count );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_flush_key_done_request( const struct flush_key_done_request *req )
++{
++    dump_abstime( " timestamp_counter=", &req->timestamp_counter );
++    fprintf( stderr, ", branch=%d", req->branch );
++}
++
+ static void dump_enum_key_request( const struct enum_key_request *req )
+ {
+     fprintf( stderr, " hkey=%04x", req->hkey );
+@@ -1200,7 +1221,12 @@ static void dump_unload_registry_request( const struct unload_registry_request *
+ static void dump_save_registry_request( const struct save_registry_request *req )
+ {
+     fprintf( stderr, " hkey=%04x", req->hkey );
+-    fprintf( stderr, ", file=%04x", req->file );
++}
++
++static void dump_save_registry_reply( const struct save_registry_reply *req )
++{
++    fprintf( stderr, " total=%u", req->total );
++    dump_varargs_bytes( ", data=", cur_size );
+ }
+ 
+ static void dump_set_registry_notification_request( const struct set_registry_notification_request *req )
+@@ -1457,6 +1483,18 @@ static void dump_send_hardware_message_reply( const struct send_hardware_message
+     fprintf( stderr, ", new_y=%d", req->new_y );
+ }
+ 
++static void dump_track_mouse_from_pointer_request( const struct track_mouse_from_pointer_request *req )
++{
++    fprintf( stderr, " win=%08x", req->win );
++    fprintf( stderr, ", msg=%08x", req->msg );
++    fprintf( stderr, ", pointer_id=%08x", req->pointer_id );
++}
++
++static void dump_track_mouse_from_pointer_reply( const struct track_mouse_from_pointer_reply *req )
++{
++    fprintf( stderr, " cursor_pos_updated=%d", req->cursor_pos_updated );
++}
++
+ static void dump_get_message_request( const struct get_message_request *req )
+ {
+     fprintf( stderr, " flags=%08x", req->flags );
+@@ -2159,6 +2197,7 @@ static void dump_set_user_object_info_request( const struct set_user_object_info
+     fprintf( stderr, " handle=%04x", req->handle );
+     fprintf( stderr, ", flags=%08x", req->flags );
+     fprintf( stderr, ", obj_flags=%08x", req->obj_flags );
++    dump_timeout( ", close_timeout=", &req->close_timeout );
+ }
+ 
+ static void dump_set_user_object_info_reply( const struct set_user_object_info_reply *req )
+@@ -2212,11 +2251,12 @@ static void dump_get_thread_input_reply( const struct get_thread_input_reply *re
+     dump_obj_locator( " locator=", &req->locator );
+ }
+ 
+-static void dump_get_last_input_time_request( const struct get_last_input_time_request *req )
++static void dump_set_user_input_time_request( const struct set_user_input_time_request *req )
+ {
++    fprintf( stderr, " set=%d", req->set );
+ }
+ 
+-static void dump_get_last_input_time_reply( const struct get_last_input_time_reply *req )
++static void dump_set_user_input_time_reply( const struct set_user_input_time_reply *req )
+ {
+     fprintf( stderr, " time=%08x", req->time );
+ }
+@@ -2848,6 +2888,18 @@ static void dump_get_directory_entries_reply( const struct get_directory_entries
+     dump_varargs_directory_entries( ", entries=", cur_size );
+ }
+ 
++static void dump_query_directory_file_request( const struct query_directory_file_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", restart_scan=%08x", req->restart_scan );
++}
++
++static void dump_query_directory_file_reply( const struct query_directory_file_reply *req )
++{
++    fprintf( stderr, " total_len=%u", req->total_len );
++    dump_varargs_directory_file_entries( ", entries=", cur_size );
++}
++
+ static void dump_create_symlink_request( const struct create_symlink_request *req )
+ {
+     fprintf( stderr, " access=%08x", req->access );
+@@ -3028,6 +3080,7 @@ static void dump_get_kernel_object_handle_reply( const struct get_kernel_object_
+ static void dump_make_process_system_request( const struct make_process_system_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
++    dump_timeout( ", desktop_close_timeout=", &req->desktop_close_timeout );
+ }
+ 
+ static void dump_make_process_system_reply( const struct make_process_system_reply *req )
+@@ -3396,6 +3449,7 @@ static void dump_get_inproc_sync_fd_reply( const struct get_inproc_sync_fd_reply
+ {
+     fprintf( stderr, " type=%d", req->type );
+     fprintf( stderr, ", access=%08x", req->access );
++    fprintf( stderr, ", fsync_shm_idx=%08x", req->fsync_shm_idx );
+ }
+ 
+ static void dump_get_inproc_alert_fd_request( const struct get_inproc_alert_fd_request *req )
+@@ -3405,6 +3459,7 @@ static void dump_get_inproc_alert_fd_request( const struct get_inproc_alert_fd_r
+ static void dump_get_inproc_alert_fd_reply( const struct get_inproc_alert_fd_reply *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", fsync_shm_idx=%08x", req->fsync_shm_idx );
+ }
+ 
+ static void dump_d3dkmt_object_create_request( const struct d3dkmt_object_create_request *req )
+@@ -3509,6 +3564,11 @@ static void dump_d3dkmt_mutex_release_request( const struct d3dkmt_mutex_release
+     dump_varargs_bytes( ", runtime=", cur_size );
+ }
+ 
++static void dump_fsync_free_shm_idx_request( const struct fsync_free_shm_idx_request *req )
++{
++    fprintf( stderr, " shm_idx=%08x", req->shm_idx );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3603,6 +3663,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_open_key_request,
+     (dump_func)dump_delete_key_request,
+     (dump_func)dump_flush_key_request,
++    (dump_func)dump_flush_key_done_request,
+     (dump_func)dump_enum_key_request,
+     (dump_func)dump_set_key_value_request,
+     (dump_func)dump_get_key_value_request,
+@@ -3635,6 +3696,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_send_message_request,
+     (dump_func)dump_post_quit_message_request,
+     (dump_func)dump_send_hardware_message_request,
++    (dump_func)dump_track_mouse_from_pointer_request,
+     (dump_func)dump_get_message_request,
+     (dump_func)dump_reply_message_request,
+     (dump_func)dump_accept_hardware_message_request,
+@@ -3702,7 +3764,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_unregister_hotkey_request,
+     (dump_func)dump_attach_thread_input_request,
+     (dump_func)dump_get_thread_input_request,
+-    (dump_func)dump_get_last_input_time_request,
++    (dump_func)dump_set_user_input_time_request,
+     (dump_func)dump_get_key_state_request,
+     (dump_func)dump_set_key_state_request,
+     (dump_func)dump_set_foreground_window_request,
+@@ -3755,6 +3817,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_create_directory_request,
+     (dump_func)dump_open_directory_request,
+     (dump_func)dump_get_directory_entries_request,
++    (dump_func)dump_query_directory_file_request,
+     (dump_func)dump_create_symlink_request,
+     (dump_func)dump_open_symlink_request,
+     (dump_func)dump_query_symlink_request,
+@@ -3819,6 +3882,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_d3dkmt_object_open_name_request,
+     (dump_func)dump_d3dkmt_mutex_acquire_request,
+     (dump_func)dump_d3dkmt_mutex_release_request,
++    (dump_func)dump_fsync_free_shm_idx_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -3912,6 +3976,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_create_key_reply,
+     (dump_func)dump_open_key_reply,
+     NULL,
++    (dump_func)dump_flush_key_reply,
+     NULL,
+     (dump_func)dump_enum_key_reply,
+     NULL,
+@@ -3920,7 +3985,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     NULL,
+     NULL,
+-    NULL,
++    (dump_func)dump_save_registry_reply,
+     NULL,
+     NULL,
+     (dump_func)dump_create_timer_reply,
+@@ -3945,6 +4010,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     NULL,
+     (dump_func)dump_send_hardware_message_reply,
++    (dump_func)dump_track_mouse_from_pointer_reply,
+     (dump_func)dump_get_message_reply,
+     NULL,
+     NULL,
+@@ -4012,7 +4078,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_unregister_hotkey_reply,
+     NULL,
+     (dump_func)dump_get_thread_input_reply,
+-    (dump_func)dump_get_last_input_time_reply,
++    (dump_func)dump_set_user_input_time_reply,
+     (dump_func)dump_get_key_state_reply,
+     NULL,
+     (dump_func)dump_set_foreground_window_reply,
+@@ -4065,6 +4131,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_create_directory_reply,
+     (dump_func)dump_open_directory_reply,
+     (dump_func)dump_get_directory_entries_reply,
++    (dump_func)dump_query_directory_file_reply,
+     (dump_func)dump_create_symlink_reply,
+     (dump_func)dump_open_symlink_reply,
+     (dump_func)dump_query_symlink_reply,
+@@ -4129,6 +4196,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_d3dkmt_object_open_name_reply,
+     (dump_func)dump_d3dkmt_mutex_acquire_reply,
+     NULL,
++    NULL,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4223,6 +4291,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "open_key",
+     "delete_key",
+     "flush_key",
++    "flush_key_done",
+     "enum_key",
+     "set_key_value",
+     "get_key_value",
+@@ -4255,6 +4324,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "send_message",
+     "post_quit_message",
+     "send_hardware_message",
++    "track_mouse_from_pointer",
+     "get_message",
+     "reply_message",
+     "accept_hardware_message",
+@@ -4322,7 +4392,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "unregister_hotkey",
+     "attach_thread_input",
+     "get_thread_input",
+-    "get_last_input_time",
++    "set_user_input_time",
+     "get_key_state",
+     "set_key_state",
+     "set_foreground_window",
+@@ -4375,6 +4445,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "create_directory",
+     "open_directory",
+     "get_directory_entries",
++    "query_directory_file",
+     "create_symlink",
+     "open_symlink",
+     "query_symlink",
+@@ -4439,6 +4510,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "d3dkmt_object_open_name",
+     "d3dkmt_mutex_acquire",
+     "d3dkmt_mutex_release",
++    "fsync_free_shm_idx",
+ };
+ 
+ static const struct
+@@ -4518,7 +4590,6 @@ static const struct
+     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },
+     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
+     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },
+-    { "INVALID_STATE_TRANSITION",    STATUS_INVALID_STATE_TRANSITION },
+     { "INVALID_USER_BUFFER",         STATUS_INVALID_USER_BUFFER },
+     { "IO_REPARSE_DATA_INVALID",     STATUS_IO_REPARSE_DATA_INVALID },
+     { "IO_REPARSE_TAG_INVALID",      STATUS_IO_REPARSE_TAG_INVALID },
+@@ -4545,6 +4616,7 @@ static const struct
+     { "NO_IMPERSONATION_TOKEN",      STATUS_NO_IMPERSONATION_TOKEN },
+     { "NO_MEMORY",                   STATUS_NO_MEMORY },
+     { "NO_MORE_ENTRIES",             STATUS_NO_MORE_ENTRIES },
++    { "NO_MORE_FILES",               STATUS_NO_MORE_FILES },
+     { "NO_SUCH_DEVICE",              STATUS_NO_SUCH_DEVICE },
+     { "NO_SUCH_FILE",                STATUS_NO_SUCH_FILE },
+     { "NO_TOKEN",                    STATUS_NO_TOKEN },

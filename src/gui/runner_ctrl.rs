@@ -534,12 +534,17 @@ impl CMonApp {
         } else {
             None
         };
+        let persistent_pfx = self.active_pc_profile.as_deref().map(|name| {
+            let dir = Self::pc_profile_dir(name);
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        });
         let cfg = crate::runner::RunConfig {
             exe: PathBuf::from(&exe),
             args: Vec::new(),
             log_path: log_path.clone(),
             proton_dir: None,
-            prefix_dir: None,
+            prefix_dir: persistent_pfx,
             filter: if filter.is_empty() { None } else { Some(filter) },
             exclude: None,
             include_ntdll: false,
@@ -608,6 +613,7 @@ impl CMonApp {
             },
             mock_cert_sync: self.mock_cert_sync,
             hide_wine_exports: self.hide_wine_exports && !self.fake_wine,
+            launch_via_explorer: self.launch_via_explorer,
         };
 
         let (tx, rx) = mpsc::sync_channel(32);

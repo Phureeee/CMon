@@ -2,7 +2,12 @@
 name = "cmon"
 version = "0.1.0"
 edition = "2021"
-description = "Isolated GE-Proton API call tracer and analyzer"
+description = "Isolated Linux debugger, API tracer, and analysis suite for Windows programs under GE-Proton + Bubblewrap"
+license-file = "LICENSE"
+repository = "https://github.com/Phureeee/CMon"
+readme = "README.md"
+keywords = ["debugger", "wine", "proton", "tracer", "reverse-engineering"]
+categories = ["development-tools::debugging"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
