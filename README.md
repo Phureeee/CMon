@@ -4,6 +4,9 @@
 [![License: Non-Commercial](https://img.shields.io/badge/License-Non--Commercial-crimson.svg)](LICENSE)
 [![Platform: Linux x64](https://img.shields.io/badge/Platform-Linux%20x64-blue.svg)](#requirements)
 
+> **Note from the author (Phuree):**
+> Hey, this is the owner of this project, Phuree. I originally kept this project private for personal use, but today I thought things over — I don't care anymore about what money it could make or anything like that. This tool can catch multiple C2 executables, malware, and even cheat programs. Have fun with my project! I might update it whenever I feel like it, though I'm feeling pretty down right now so we'll see.
+
 **CMon** is a Linux desktop debugger, API call tracer, and dynamic analysis workbench for Windows executables. It runs targets inside an isolated **Bubblewrap (`bwrap`)** sandbox under **GE-Proton** with custom Wine DLL overlays and records structured Win32/NT API calls in JSONL format.
 
 ## Key Features
